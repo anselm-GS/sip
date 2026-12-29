@@ -1,7 +1,7 @@
 /**
  * [INPUT]: article_media 在正文精简前提取直链视频、封面与清晰图。depends on dom_smoothie, dom_query, htmd, flate2, reqwest, regex, chrono, parking_lot, serde_json, state::SipState, wk_cookies::fetch_page_via_wkwebview_with_script
  * [OUTPUT]: 全文分析复用网页请求标识与弱正文判定。 clean_converted_markdown 清理链接内 &#10; 实体与多余空行（不改动围栏代码块）。normalize_wechat_dom / normalize_zhihu_dom 幂等还原公众号语义结构与剥离知乎直答注入链。scoped_markdown 清理指定正文并保留代码。clean_html_fragment 复用水合懒加载与片段净化。is_wechat_verification_page 识别微信「环境异常」拦截并在抓取失败时回退 EveryInfra 云端提取。网页预览与剪藏共享视频地址。纯视频页保留标题和播放入口。exports ExtractedArticle, extract_from_html, fetch_and_extract_article, html_to_markdown, build_obsidian_clipper_markdown, google_doc_mobilebasic_url, is_google_doc_editor_shell, detect_x_short_link_post, and wayback_page_url
- * [POS]: Unified 3-layer web content extraction engine in ext/sip-native (Layer 0 site-specific extractors -> Layer 1 pure-Rust HTML5 dom_smoothie -> Layer 2 macOS offscreen WKWebView + embedded Defuddle -> polite Wayback fallback) with Pandoc/footnote/MathML protection, Google Docs /mobilebasic, and X short-post auto-expansion
+ * [POS]: Unified 3-layer web content extraction engine in ext/sip-native (Layer 0 site-specific extractors -> Layer 1 pure-Rust HTML5 dom_smoothie -> Layer 2 macOS offscreen WKWebView / Windows WebView2 + embedded Defuddle -> polite Wayback and Jina Reader fallbacks for access-blocked pages) with Pandoc/footnote/MathML protection, Google Docs /mobilebasic, and X short-post auto-expansion
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::state::SipState;
@@ -29,6 +29,8 @@ const SIP_ANCHOR_PREFIX: &str = "#sip-anchor:";
 const X_SHORT_POST_MAX_WORDS: usize = 80;
 const WAYBACK_MIN_INTERVAL: Duration = Duration::from_secs(12);
 const WAYBACK_MAX_PER_MIN: u32 = 5;
+const JINA_READER_ENDPOINT: &str = "https://r.jina.ai/";
+const JINA_READER_TIMEOUT: Duration = Duration::from_secs(35);
 const WECHAT_VERIFY_BASE_MSG: &str = "微信触发「环境异常」人机验证，无法直接抓取正文；请点「打开原文」在浏览器查看后用 Sip 扩展剪藏";
 
 pub(crate) fn is_wechat_article_host(url: &str) -> bool {
@@ -1762,6 +1764,66 @@ async fn fetch_via_wayback(state: &SipState, url: &str) -> Result<ExtractedArtic
     Ok(art)
 }
 
+/// Access-control statuses where a server-side reader (which fetches from another network and renders JS)
+/// is worth trying after direct HTTP, WebView and site-specific fallbacks failed.
+fn is_reader_fallback_status(code: u16) -> bool {
+    matches!(code, 401 | 403 | 429 | 451)
+}
+
+fn needs_external_reader_fallback(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<reqwest::Error>()
+        .and_then(|e| e.status())
+        .is_some_and(|status| is_reader_fallback_status(status.as_u16()))
+}
+
+fn jina_reader_url(url: &str) -> String {
+    format!("{JINA_READER_ENDPOINT}{url}")
+}
+
+/// Extracts a reader-service HTML response with the same dom_smoothie pipeline used for direct fetches.
+fn extract_jina_reader_html(url: &str, html: &str) -> Result<ExtractedArticle> {
+    let body = html.trim();
+    let looks_like_html = body.starts_with("<!")
+        || body.starts_with("<html")
+        || body.starts_with("<HTML")
+        || body.contains("<html")
+        || body.contains("<body");
+    if body.len() < 40 || !looks_like_html {
+        return Err(anyhow!("Jina Reader 未返回可用 HTML"));
+    }
+    let mut art = extract_from_html(body, url)?;
+    if art.text_content.trim().chars().count() < 40 && art.video_url.is_none() {
+        return Err(anyhow!("Jina Reader 未提取到足够正文"));
+    }
+    art.engine = format!("jina-reader-{}", art.engine);
+    Ok(art)
+}
+
+async fn fetch_via_jina_reader(state: &SipState, url: &str) -> Result<ExtractedArticle> {
+    if is_private_or_local_url(url) || google_doc_mobilebasic_url(url).is_some() {
+        return Err(anyhow!("跳过外部阅读器回源"));
+    }
+    let resp = state
+        .http()
+        .get(jina_reader_url(url))
+        .header("User-Agent", DESKTOP_SAFARI_UA)
+        .header("X-Return-Format", "html")
+        .header("X-Timeout", "20")
+        .header("DNT", "1")
+        .timeout(JINA_READER_TIMEOUT)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("Jina Reader 返回 HTTP {}", resp.status().as_u16()));
+    }
+    let bytes = resp.bytes().await?;
+    if bytes.len() > 6 * 1024 * 1024 {
+        return Err(anyhow!("Jina Reader 页面过大"));
+    }
+    let html = String::from_utf8_lossy(&bytes);
+    extract_jina_reader_html(url, &html)
+}
+
 fn escape_yt_html(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -2165,6 +2227,11 @@ async fn fetch_and_extract_article_inner(
                 }
                 if is_wechat_verify_err(&http_err) {
                     return Err(http_err);
+                }
+            }
+            if allow_wkwebview_fallback && needs_external_reader_fallback(&http_err) {
+                if let Ok(reader_art) = fetch_via_jina_reader(state, trimmed).await {
+                    return Ok(reader_art);
                 }
             }
             if depth == 0 {
@@ -2600,5 +2667,49 @@ mod tests {
         assert!(art.content_markdown.contains("`E=mc^2`"), "{}", art.content_markdown);
         assert!(art.content_markdown.contains("https://picx.zhimg.com/v2-demo_r.jpg"));
         assert!(art.content_markdown.contains("[完整指南](https://example.com/guide)"));
+    }
+
+    #[test]
+    fn reader_fallback_only_runs_for_access_blocks() {
+        for code in [401, 403, 429, 451] {
+            assert!(is_reader_fallback_status(code), "{code}");
+        }
+        for code in [400, 404, 500, 502, 503] {
+            assert!(!is_reader_fallback_status(code), "{code}");
+        }
+        assert_eq!(
+            jina_reader_url("https://thereader.mitpress.mit.edu/ai-is-making-everything-sound-the-same/"),
+            "https://r.jina.ai/https://thereader.mitpress.mit.edu/ai-is-making-everything-sound-the-same/"
+        );
+    }
+
+    #[test]
+    fn jina_reader_html_reuses_readability_extractor() {
+        let html = r#"<!doctype html><html><head><title>AI Is Making Everything Sound the Same</title></head><body>
+            <header><nav>Home Newsletter Subscribe</nav></header>
+            <article>
+                <h1>AI Is Making Everything Sound the Same</h1>
+                <p>LLMs gorge on idiosyncratic, human-generated content, only to spit out bland approximations of the mean. This fallback should still recover the full article after the origin blocks direct requests with a 403 response.</p>
+                <p>The second paragraph makes sure the extracted body is comfortably longer than the minimum length used by the fallback validation.</p>
+            </article>
+            <footer>Footer links</footer>
+        </body></html>"#;
+        let art = extract_jina_reader_html(
+            "https://thereader.mitpress.mit.edu/ai-is-making-everything-sound-the-same/",
+            html,
+        )
+        .expect("reader HTML should extract");
+        assert!(art.engine.starts_with("jina-reader-"), "{}", art.engine);
+        assert!(art.text_content.contains("bland approximations of the mean"), "{}", art.text_content);
+        assert!(art.text_content.contains("second paragraph"), "{}", art.text_content);
+        assert!(!art.text_content.contains("Newsletter Subscribe"));
+    }
+
+    #[test]
+    fn jina_reader_rejects_non_html_responses() {
+        let err = extract_jina_reader_html("https://example.com", r#"{"error":"rate limited"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTML"), "{err}");
     }
 }
