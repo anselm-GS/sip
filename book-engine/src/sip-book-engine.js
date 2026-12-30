@@ -993,6 +993,7 @@ class SipBookController {
     this.vocabWords = [];
     this.bilingualEnabled = false;
     this.lastDblClickAt = 0;
+    this.lastDblClickPoint = null;
     this.lastAnnotationClickAt = 0;
     this.wheelState = createWheelPageTurnState();
     this.hostPointerDown = null;
@@ -1636,13 +1637,63 @@ class SipBookController {
     }
   }
 
+  // 双击单词时，WebKit 偶尔会因相邻 inline 节点选中前一个词的末尾；按点击位置重新取词，避免查错词和浮卡锚点偏移。
+  wordRangeAtPoint(doc, x, y) {
+    let node = null;
+    let offset = 0;
+    try {
+      if (typeof doc.caretPositionFromPoint === "function") {
+        const pos = doc.caretPositionFromPoint(x, y);
+        if (pos?.offsetNode) {
+          node = pos.offsetNode;
+          offset = pos.offset;
+        }
+      }
+      if (!node && typeof doc.caretRangeFromPoint === "function") {
+        const r = doc.caretRangeFromPoint(x, y);
+        if (r) {
+          node = r.startContainer;
+          offset = r.startOffset;
+        }
+      }
+    } catch {}
+    if (!node || node.nodeType !== 3) return null;
+    const value = node.nodeValue || "";
+    const isWordChar = (ch) => /[A-Za-z0-9\u00C0-\u024F'’\-]/.test(ch);
+    let idx = Math.max(0, Math.min(offset, value.length));
+    if (idx >= value.length || !isWordChar(value[idx])) idx--;
+    if (idx < 0 || !isWordChar(value[idx])) return null;
+    let start = idx;
+    let end = idx + 1;
+    while (start > 0 && isWordChar(value[start - 1])) start--;
+    while (end < value.length && isWordChar(value[end])) end++;
+    const word = value.slice(start, end);
+    if (!word || !/[A-Za-z]/.test(word)) return null;
+    const range = doc.createRange();
+    range.setStart(node, start);
+    range.setEnd(node, end);
+    return range;
+  }
+
   emitFoliateSelectionFromDoc(doc, index) {
     if (!doc) return false;
     const sel = doc.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
-    const text = sel.toString().replace(/\s+/g, " ").trim();
+    let range = sel.getRangeAt(0);
+    if (Date.now() - this.lastDblClickAt < 340 && this.lastDblClickPoint) {
+      const wordRange = this.wordRangeAtPoint(doc, this.lastDblClickPoint.x, this.lastDblClickPoint.y);
+      if (wordRange) {
+        try {
+          sel.removeAllRanges();
+          sel.addRange(wordRange);
+          range = sel.getRangeAt(0);
+        } catch {
+          range = wordRange;
+        }
+      }
+    }
+    const text = range.toString().replace(/\s+/g, " ").trim();
     if (!text) return false;
-    const range = sel.getRangeAt(0);
     let cfi = "";
     try {
       cfi = this.foliateView?.getCFI?.(index, range) || "";
@@ -1748,8 +1799,9 @@ class SipBookController {
       };
     });
 
-    doc.addEventListener("dblclick", () => {
+    doc.addEventListener("dblclick", (e) => {
       this.lastDblClickAt = Date.now();
+      this.lastDblClickPoint = { x: e.clientX, y: e.clientY };
     });
 
     doc.addEventListener("pointerdown", () => {
