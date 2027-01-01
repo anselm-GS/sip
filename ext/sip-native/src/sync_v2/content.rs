@@ -212,6 +212,34 @@ pub(super) async fn sync_v2_transcripts(
         merged_index = merge_transcripts_index(&merged_index, &remote);
     }
 
+    // 并发预取所有需要拉取的字幕 blob，避免串行等待 iCloud 下载。
+    let transcript_pull_paths: Vec<String> = remote_candidates
+        .iter()
+        .filter(|rref| {
+            let matched_ep = local_ep_by_key
+                .get(&rref.ep_key)
+                .or_else(|| local_ep_by_alias.get(&rref.ep_key));
+            let canonical_key = matched_ep
+                .and_then(map_episode_key)
+                .unwrap_or_else(|| rref.ep_key.clone());
+            let local_ref = local_index
+                .entries
+                .get(&canonical_key)
+                .or_else(|| local_index.entries.get(&rref.ep_key));
+            let need_pull = match local_ref {
+                None => true,
+                Some(lr) => should_replace_transcript_ref(lr, rref) || (rref.has_zh && !lr.has_zh),
+            };
+            need_pull
+                && is_v2_blob_path(&rref.blob_path)
+                && rref.blob_path.starts_with("_sip/v2/blobs/transcripts/")
+        })
+        .map(|r| r.blob_path.clone())
+        .collect();
+    if !transcript_pull_paths.is_empty() {
+        client.prefetch_icloud_paths(&transcript_pull_paths);
+    }
+
     let mut applied = 0usize;
     for rref in remote_candidates {
         let matched_ep = local_ep_by_key
@@ -1344,6 +1372,36 @@ pub(super) async fn sync_v2_clips(
         else {
             continue;
         };
+        // 并发预取该设备上所有待拉取的剪藏 blob，避免串行等待 iCloud 下载。
+        let clip_pull_paths: Vec<String> = remote
+            .entries
+            .values()
+            .filter(|r| {
+                if !r.deleted_hlc.is_zero() && r.deleted_hlc >= r.updated_hlc {
+                    return false;
+                }
+                if local_clip_tombstones
+                    .get(&r.key)
+                    .copied()
+                    .is_some_and(|dts| dts >= r.updated_hlc.as_ms())
+                {
+                    return false;
+                }
+                let local_entry = local_index.entries.get(&r.key);
+                let need_pull = match local_entry {
+                    None => true,
+                    Some(le) => r.updated_hlc > le.updated_hlc && r.content_hash != le.content_hash,
+                };
+                need_pull
+                    && is_v2_blob_path(&r.blob_path)
+                    && r.blob_path.starts_with("_sip/v2/blobs/clips/")
+            })
+            .map(|r| r.blob_path.clone())
+            .collect();
+        if !clip_pull_paths.is_empty() {
+            client.prefetch_icloud_paths(&clip_pull_paths);
+        }
+
         for r in remote.entries.values() {
             if !r.deleted_hlc.is_zero() && r.deleted_hlc >= r.updated_hlc {
                 let local_dts = local_clip_tombstones.get(&r.key).copied().unwrap_or(0);
@@ -1649,6 +1707,26 @@ pub(super) async fn sync_v2_episode_artifacts(
         };
         remote_refs.extend(remote.entries.values().cloned());
         merged_index = merge_episode_artifacts_index(&merged_index, &remote);
+    }
+
+    // 并发预取所有待拉取的音视频 AI 产物 blob。
+    let ep_artifact_pull_paths: Vec<String> = remote_refs
+        .iter()
+        .filter(|rref| {
+            let need_pull = match local_index.entries.get(&rref.ep_key) {
+                None => true,
+                Some(lr) => rref.blob_hash != lr.blob_hash,
+            };
+            need_pull
+                && is_v2_blob_path(&rref.blob_path)
+                && rref
+                    .blob_path
+                    .starts_with("_sip/v2/blobs/episode_artifacts/")
+        })
+        .map(|r| r.blob_path.clone())
+        .collect();
+    if !ep_artifact_pull_paths.is_empty() {
+        client.prefetch_icloud_paths(&ep_artifact_pull_paths);
     }
 
     let mut applied = 0usize;
@@ -2019,6 +2097,26 @@ pub(super) async fn sync_v2_article_artifacts(
         };
         remote_refs.extend(remote.entries.values().cloned());
         merged_index = merge_article_artifacts_index(&merged_index, &remote);
+    }
+
+    // 并发预取所有待拉取的文章 AI 产物 blob。
+    let art_artifact_pull_paths: Vec<String> = remote_refs
+        .iter()
+        .filter(|rref| {
+            let need_pull = match local_index.entries.get(&rref.key) {
+                None => true,
+                Some(lr) => rref.blob_hash != lr.blob_hash,
+            };
+            need_pull
+                && is_v2_blob_path(&rref.blob_path)
+                && rref
+                    .blob_path
+                    .starts_with("_sip/v2/blobs/article_artifacts/")
+        })
+        .map(|r| r.blob_path.clone())
+        .collect();
+    if !art_artifact_pull_paths.is_empty() {
+        client.prefetch_icloud_paths(&art_artifact_pull_paths);
     }
 
     let mut applied = 0usize;

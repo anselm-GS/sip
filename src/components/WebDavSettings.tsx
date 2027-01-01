@@ -237,6 +237,13 @@ function pickBestDetectedFolder(folders: DetectedCloudFolder[]): DetectedCloudFo
   return best;
 }
 
+function formatSyncError(e: unknown): string {
+  return (
+    (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/i, "").trim() ||
+    "操作失败"
+  );
+}
+
 function formatSyncTime(ts: number): string {
   if (!ts) return "尚未同步";
   const diff = Date.now() - ts;
@@ -469,7 +476,7 @@ export function WebDavSettings(props: { inDialog?: boolean }) {
       localFolderLabel.set("自定义文件夹");
       dialogFeedback.set(null);
     } catch (e) {
-      notify(String(e), "error");
+      notify(formatSyncError(e), "error");
     }
   }
 
@@ -488,7 +495,7 @@ export function WebDavSettings(props: { inDialog?: boolean }) {
       password.set(raw);
       dialogFeedback.set({ ok: true, text: "已填入应用密码" });
     } catch (e) {
-      dialogFeedback.set({ ok: false, text: `读取剪贴板失败：${String(e)}` });
+      dialogFeedback.set({ ok: false, text: `读取剪贴板失败：${formatSyncError(e)}` });
     }
   }
 
@@ -590,7 +597,7 @@ export function WebDavSettings(props: { inDialog?: boolean }) {
       }
       await saveAndSyncTarget(remoteDir());
     } catch (e) {
-      dialogFeedback.set({ ok: false, text: `连接失败：${String(e)}` });
+      dialogFeedback.set({ ok: false, text: `连接失败：${formatSyncError(e)}` });
     } finally {
       saving.set(false);
     }
@@ -605,7 +612,7 @@ export function WebDavSettings(props: { inDialog?: boolean }) {
       remoteDir.set(target);
       await saveAndSyncTarget(target);
     } catch (e) {
-      dialogFeedback.set({ ok: false, text: `连接失败：${String(e)}` });
+      dialogFeedback.set({ ok: false, text: `连接失败：${formatSyncError(e)}` });
     } finally {
       saving.set(false);
     }
@@ -639,7 +646,7 @@ export function WebDavSettings(props: { inDialog?: boolean }) {
       inlineError.set("");
       notify("已断开云同步，本机资料已保留");
     } catch (e) {
-      dialogFeedback.set({ ok: false, text: `断开失败：${String(e)}` });
+      dialogFeedback.set({ ok: false, text: `断开失败：${formatSyncError(e)}` });
     } finally {
       disconnecting.set(false);
     }
@@ -656,7 +663,7 @@ export function WebDavSettings(props: { inDialog?: boolean }) {
         webDavStatus.set(st);
       } catch (e) {
         autoSync.set(!next);
-        notify(String(e), "error");
+        notify(formatSyncError(e), "error");
       } finally {
         saving.set(false);
       }
@@ -671,7 +678,7 @@ export function WebDavSettings(props: { inDialog?: boolean }) {
         webDavStatus.set(st);
       } catch (e) {
         onDemandDownload.set(!next);
-        notify(String(e), "error");
+        notify(formatSyncError(e), "error");
       }
     }
   }
@@ -684,7 +691,7 @@ export function WebDavSettings(props: { inDialog?: boolean }) {
         webDavStatus.set(st);
       } catch (e) {
         scanSubfolders.set(!next);
-        notify(String(e), "error");
+        notify(formatSyncError(e), "error");
       }
     }
   }

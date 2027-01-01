@@ -382,9 +382,12 @@ export async function syncWebDavNow(manual = true) {
     }
     return res.report;
   } catch (e) {
-    void reloadWebDavStatus();
+    const msg =
+      (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/i, "").trim() ||
+      "云同步失败";
+    await reloadWebDavStatus().catch(() => {});
     if (manual) {
-      notify(`云同步失败：${String(e)}`, "error");
+      notify(`云同步失败：${msg}`, "error");
     }
     return null;
   } finally {

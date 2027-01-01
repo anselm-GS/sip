@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Rust 工作线程传入 iCloud 目录或文件绝对路径、临时副本路径与等待超时。
- * [OUTPUT]: 提供 sip_macos_icloud_is_ubiquitous_path、sip_macos_icloud_materialize、sip_macos_icloud_read_file、sip_macos_icloud_write_file、sip_macos_icloud_list_dir、sip_macos_icloud_delete_file。
+ * [OUTPUT]: 提供 sip_macos_icloud_is_ubiquitous_path、sip_macos_icloud_prefetch、sip_macos_icloud_materialize、sip_macos_icloud_read_file、sip_macos_icloud_write_file、sip_macos_icloud_list_dir、sip_macos_icloud_delete_file。
  * [POS]: macOS 桌面端 iCloud 云盘协调桥接层（ARC / 纯 Foundation）。通过 NSFileCoordinator 协调原子读写与删除、识别 .icloud 占位符、触发并有界等待下载、使用 NSFileVersion 自动消解 _sip/ 内部冲突。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -69,6 +69,7 @@ static BOOL sip_resolve_conflicts(NSURL *url, NSFileCoordinator *coordinator) {
         v.resolved = YES;
     }
     [NSFileVersion removeOtherVersionsOfItemAtURL:url error:NULL];
+    [url removeCachedResourceValueForKey:NSURLUbiquitousItemHasUnresolvedConflictsKey];
     NSNumber *stillConflicted = nil;
     [url getResourceValue:&stillConflicted forKey:NSURLUbiquitousItemHasUnresolvedConflictsKey error:NULL];
     return !stillConflicted.boolValue;
@@ -89,6 +90,7 @@ static BOOL sip_materialize_url(NSURL *url, uint32_t timeout_ms, NSFileCoordinat
     }
 
     // 1. 若有未解决冲突且位于 _sip/ 内部，自动取最新版本并清理冲突标记。
+    [url removeAllCachedResourceValues];
     if (exists) {
         NSNumber *hasConflict = nil;
         [url getResourceValue:&hasConflict forKey:NSURLUbiquitousItemHasUnresolvedConflictsKey error:NULL];
@@ -101,6 +103,7 @@ static BOOL sip_materialize_url(NSURL *url, uint32_t timeout_ms, NSFileCoordinat
     }
 
     // 2. 检查下载状态；若为占位符或非 Current，主动触发下载并有界等待。
+    [url removeAllCachedResourceValues];
     NSString *status = nil;
     [url getResourceValue:&status forKey:NSURLUbiquitousItemDownloadingStatusKey error:NULL];
     BOOL needsDownload = isPlaceholder
@@ -110,9 +113,13 @@ static BOOL sip_materialize_url(NSURL *url, uint32_t timeout_ms, NSFileCoordinat
 
     NSError *dlErr = nil;
     BOOL requested = [fm startDownloadingUbiquitousItemAtURL:url error:&dlErr];
+    if (!requested && isPlaceholder) {
+        requested = [fm startDownloadingUbiquitousItemAtURL:[NSURL fileURLWithPath:placeholderPath] error:&dlErr];
+    }
     uint32_t elapsed = 0;
-    uint32_t step = 200;
     while (elapsed < timeout_ms) {
+        // 必须每次清除 NSURL 缓存，否则 FileProvider 下载完成后仍一直读到旧的 NotDownloaded。
+        [url removeAllCachedResourceValues];
         NSString *curStatus = nil;
         [url getResourceValue:&curStatus forKey:NSURLUbiquitousItemDownloadingStatusKey error:NULL];
         BOOL nowExists = [fm fileExistsAtPath:nsPath];
@@ -121,10 +128,12 @@ static BOOL sip_materialize_url(NSURL *url, uint32_t timeout_ms, NSFileCoordinat
             ![curStatus isEqualToString:NSURLUbiquitousItemDownloadingStatusDownloaded]) {
             return YES;
         }
+        uint32_t step = (elapsed < 1000) ? 50 : 200;
         [NSThread sleepForTimeInterval:(double)step / 1000.0];
         elapsed += step;
     }
 
+    [url removeAllCachedResourceValues];
     NSString *finalStatus = nil;
     [url getResourceValue:&finalStatus forKey:NSURLUbiquitousItemDownloadingStatusKey error:NULL];
     if ([fm fileExistsAtPath:nsPath] &&
@@ -137,6 +146,38 @@ static BOOL sip_materialize_url(NSURL *url, uint32_t timeout_ms, NSFileCoordinat
     }
     sip_write_err(err_buf, err_len, @"iCloud 正在下载同步文件，请稍后重试");
     return NO;
+}
+
+bool sip_macos_icloud_prefetch(const char *path) {
+    @autoreleasepool {
+        NSString *nsPath = sip_path_str(path);
+        if (!nsPath.length) return false;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *parentPath = nsPath.stringByDeletingLastPathComponent;
+        NSString *name = nsPath.lastPathComponent;
+        NSString *placeholderPath = [parentPath stringByAppendingPathComponent:[NSString stringWithFormat:@".%@.icloud", name]];
+
+        BOOL exists = [fm fileExistsAtPath:nsPath];
+        BOOL isPlaceholder = !exists && [fm fileExistsAtPath:placeholderPath];
+        if (!exists && !isPlaceholder) {
+            return false;
+        }
+        NSURL *url = [NSURL fileURLWithPath:nsPath];
+        [url removeAllCachedResourceValues];
+        NSString *status = nil;
+        [url getResourceValue:&status forKey:NSURLUbiquitousItemDownloadingStatusKey error:NULL];
+        BOOL needsDownload = isPlaceholder
+            || [status isEqualToString:NSURLUbiquitousItemDownloadingStatusNotDownloaded]
+            || [status isEqualToString:NSURLUbiquitousItemDownloadingStatusDownloaded];
+        if (!needsDownload) {
+            return false;
+        }
+        BOOL ok = [fm startDownloadingUbiquitousItemAtURL:url error:NULL];
+        if (!ok && isPlaceholder) {
+            [fm startDownloadingUbiquitousItemAtURL:[NSURL fileURLWithPath:placeholderPath] error:NULL];
+        }
+        return true;
+    }
 }
 
 bool sip_macos_icloud_materialize(const char *path, uint32_t timeout_ms, char *err_buf, size_t err_len) {

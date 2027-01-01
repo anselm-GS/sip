@@ -574,6 +574,19 @@ pub async fn run_sync_v2(
         peer_manifests.push((pid, manifest, etag));
     }
 
+    // 并发预取所有远端设备上发生变更的领域文件，避免串行等待 iCloud 逐个下载。
+    let mut prefetch_peer_paths: Vec<String> = Vec::new();
+    for (pid, manifest, _) in &peer_manifests {
+        for domain in manifest.domain_hashes.keys() {
+            if domain_changed_on_peer(pid, manifest, domain, &peer_marks, force_scan) {
+                prefetch_peer_paths.push(device_domain_path(pid, domain));
+            }
+        }
+    }
+    if !prefetch_peer_paths.is_empty() {
+        client.prefetch_icloud_paths(&prefetch_peer_paths);
+    }
+
 
     let mut own_manifest = DeviceManifest {
         protocol_version: PROTOCOL_VERSION,

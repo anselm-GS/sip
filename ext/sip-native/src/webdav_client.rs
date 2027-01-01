@@ -107,6 +107,7 @@ mod macos_icloud_ffi {
 
     unsafe extern "C" {
         pub fn sip_macos_icloud_is_ubiquitous_path(path: *const c_char) -> bool;
+        pub fn sip_macos_icloud_prefetch(path: *const c_char) -> bool;
         pub fn sip_macos_icloud_materialize(
             path: *const c_char,
             timeout_ms: u32,
@@ -146,6 +147,16 @@ mod macos_icloud_ffi {
             return false;
         };
         unsafe { sip_macos_icloud_is_ubiquitous_path(c.as_ptr()) }
+    }
+
+    pub fn prefetch(path: &Path) -> bool {
+        let Some(s) = path.to_str() else {
+            return false;
+        };
+        let Ok(c) = CString::new(s) else {
+            return false;
+        };
+        unsafe { sip_macos_icloud_prefetch(c.as_ptr()) }
     }
 
     fn err_from_buf(buf: &[u8]) -> String {
@@ -373,16 +384,30 @@ impl LocalSyncClient {
 
     #[cfg(target_os = "macos")]
     fn trigger_brctl_if_placeholder(&self, target: &Path) {
-        if !target.exists() {
-            if let Some(ph) = placeholder_path_for(target) {
-                if ph.exists() {
-                    let _ = std::process::Command::new("/usr/bin/brctl")
-                        .arg("download")
-                        .arg(target)
-                        .output();
-                }
+        let is_legacy_ph = !target.exists()
+            && placeholder_path_for(target).is_some_and(|ph| ph.exists());
+        let is_dataless_candidate = self.is_icloud && target.exists();
+        if is_legacy_ph || is_dataless_candidate {
+            let _ = std::process::Command::new("/usr/bin/brctl")
+                .arg("download")
+                .arg(target)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
+
+    pub fn prefetch_icloud_paths(&self, rel_paths: &[String]) {
+        #[cfg(target_os = "macos")]
+        if self.is_icloud {
+            for rel in rel_paths {
+                let p = self.resolve_rel(rel);
+                macos_icloud_ffi::prefetch(&p);
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = rel_paths;
     }
 
     pub fn ensure_root_dir(&self) -> Result<bool> {
@@ -742,12 +767,37 @@ impl SyncTransport {
             Self::LocalFolder(c)=>{
                 use std::io::Read;
                 let p=c.root().join(rel);
+                #[cfg(target_os = "macos")]
+                if c.is_icloud() {
+                    let has_placeholder = placeholder_path_for(&p).is_some_and(|ph| ph.exists());
+                    if !p.exists() && !has_placeholder {
+                        return Ok(None);
+                    }
+                    macos_icloud_ffi::materialize(&p, 30_000)?;
+                }
                 if !p.exists(){return Ok(None)}
                 std::fs::File::open(p)?.take((CAP+1) as u64).read_to_end(&mut bytes)?;
                 anyhow::ensure!(bytes.len()<=CAP,"听读文件过大");
             }
         }
         Ok(Some(bytes))
+    }
+
+    pub fn prefetch_icloud_paths(&self, rel_paths: &[String]) {
+        if let Self::LocalFolder(c) = self {
+            let safe: Vec<String> = rel_paths
+                .iter()
+                .filter(|rel| {
+                    if rel.starts_with("_sip/v2/") || rel.starts_with("_sip/mobile-v1/keys/") {
+                        self.listening_guard(rel).is_ok()
+                    } else {
+                        true
+                    }
+                })
+                .cloned()
+                .collect();
+            c.prefetch_icloud_paths(&safe);
+        }
     }
 
     pub async fn ensure_root_dir(&self) -> Result<bool> {
@@ -2685,6 +2735,12 @@ mod icloud_unit_tests {
 
         macos_icloud_ffi::write_from(&src, &dst).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"hello-icloud-coordinator");
+
+        // Local non-ubiquitous file needs no download and materializes immediately.
+        assert!(!macos_icloud_ffi::prefetch(&dst));
+        assert!(!macos_icloud_ffi::prefetch(&dir.path().join("missing.txt")));
+        macos_icloud_ffi::materialize(&dst, 500).unwrap();
+        macos_icloud_ffi::materialize(&dir.path().join("missing.txt"), 500).unwrap();
 
         let found = macos_icloud_ffi::read_to(&dst, &out, 2000).unwrap();
         assert!(found);
