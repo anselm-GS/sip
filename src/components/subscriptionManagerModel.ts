@@ -1,6 +1,6 @@
 /**
  * [INPUT]: types 定义跨模态订阅结构。format 提供相对时间。socialMeta 提供平台排序与标签。FeedGroups 提供预设筛选与操作目标类型。
- * [OUTPUT]: exports UnifiedSubRow/SortMode/HealthFilterId/UndoSnapshot 及纯函数 buildSubscribedRows/buildUnsubscribedRows/computeSocialPlatformChips/computeHealthCounts/createRowSearch。
+ * [OUTPUT]: exports UnifiedSubRow（含 exportable）/SortMode/HealthFilterId/UndoSnapshot 及纯函数 isHttpUrl/buildSubscribedRows/buildUnsubscribedRows/computeSocialPlatformChips/computeHealthCounts/createRowSearch。
  * [POS]: SubscriptionManager 的纯数据建模、健康分桶与排序模块，与 UI 渲染层分离。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -21,6 +21,7 @@ export interface UnifiedSubRow {
   originalName?: string;
   group: string;
   subscribed: boolean;
+  exportable: boolean;
   cover?: string | null;
   url: string;
   platform: string;
@@ -79,6 +80,10 @@ export function normTs(ts?: number | null): number {
   return ts < 1e12 ? ts * 1000 : ts;
 }
 
+export function isHttpUrl(url?: string | null): boolean {
+  return /^https?:\/\//i.test((url || "").trim());
+}
+
 export function extractDomain(url: string): string {
   return url.replace(/^https?:\/\//i, "").split("/")[0] || "";
 }
@@ -133,6 +138,7 @@ export function buildSubscribedRows(input: {
     originalName: s.originalName || s.name,
     group: (s.groupName || "").trim(),
     subscribed: true,
+    exportable: false,
     cover: "",
     url: s.siteUrl || "",
     platform: "",
@@ -172,6 +178,7 @@ export function buildSubscribedRows(input: {
         title: f.title,
         group: (f.groupName || "").trim(),
         subscribed: true,
+        exportable: isHttpUrl(f.url),
         cover: "",
         url: f.url,
         platform: "",
@@ -221,6 +228,7 @@ export function buildSubscribedRows(input: {
         title: f.title,
         group: (f.groupName || "").trim(),
         subscribed: true,
+        exportable: isHttpUrl(f.url),
         cover: f.avatarUrl || "",
         url: f.siteUrl || f.url,
         platform: pid,
@@ -248,6 +256,7 @@ export function buildSubscribedRows(input: {
       title: s.title,
       group: (input.showGroups[s.id] || "").trim(),
       subscribed: true,
+      exportable: s.kind !== "single" && isHttpUrl(s.feedUrl),
       cover: s.cover || "",
       url: s.link || s.feedUrl || "",
       platform: "",
@@ -272,6 +281,7 @@ export function buildSubscribedRows(input: {
     title: o.name,
     group: (o.groupName || "").trim(),
     subscribed: true,
+    exportable: false,
     cover: "",
     url: o.folderPath || "",
     platform: "",
@@ -301,6 +311,7 @@ export function buildUnsubscribedRows(sources: QiaomuSource[]): UnifiedSubRow[] 
     originalName: s.originalName || s.name,
     group: (s.groupName || "").trim(),
     subscribed: false,
+    exportable: false,
     cover: "",
     url: s.siteUrl || "",
     platform: "",

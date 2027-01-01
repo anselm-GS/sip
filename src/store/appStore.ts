@@ -7134,7 +7134,7 @@ export async function exportOpmlToFile(): Promise<boolean> {
   try {
     const res = await sipApi.exportOpmlFile({ reveal: true });
     if (!res.feedCount) {
-      notify("当前暂无可导出的 RSS 订阅源");
+      notify("当前暂无可导出的 RSS 或音视频订阅");
       return false;
     }
     notify(`已导出 ${res.feedCount} 个订阅至 ${res.fileName}`);
@@ -7142,6 +7142,39 @@ export async function exportOpmlToFile(): Promise<boolean> {
   } catch (e) {
     notify(`导出失败：${String(e)}`, "error");
     return false;
+  }
+}
+
+export async function exportSelectedOpmlToFile(selection: {
+  personalFeedIds: string[];
+  showIds: string[];
+}): Promise<{ ok: boolean; feedCount: number; fileName: string; path: string; error?: string }> {
+  try {
+    const res = await sipApi.exportOpmlFile({ reveal: true, selection });
+    if (!res.feedCount) {
+      return {
+        ok: false,
+        feedCount: 0,
+        fileName: "",
+        path: "",
+        error: "所选订阅中暂无支持 OPML 导出的项",
+      };
+    }
+    notify(`已导出 ${res.feedCount} 个订阅至 ${res.fileName}`);
+    return {
+      ok: true,
+      feedCount: res.feedCount,
+      fileName: res.fileName,
+      path: res.path,
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      feedCount: 0,
+      fileName: "",
+      path: "",
+      error: `导出失败：${String(e)}`,
+    };
   }
 }
 

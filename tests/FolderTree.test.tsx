@@ -66,6 +66,7 @@ test("computeScopedBeforeHealth includes child-folder rows when filtering by par
     title: id,
     group,
     subscribed: true,
+    exportable: true,
     url: `https://example.com/${id}`,
     platform: "",
     handle: "",

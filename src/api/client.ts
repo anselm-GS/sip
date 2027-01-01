@@ -602,9 +602,14 @@ export const sipApi = {
       folderParents?: Record<string, string>;
     }>("/rss/opml/import-path", { path }),
 
-  exportOpml: () => rpc<{ xml: string }>("/rss/opml/export"),
+  exportOpml: (opts?: { selection?: { personalFeedIds?: string[]; showIds?: string[] } }) =>
+    rpc<{ xml: string; feedCount?: number }>("/rss/opml/export", opts ?? {}),
 
-  exportOpmlFile: (opts?: { outputDir?: string; reveal?: boolean }) =>
+  exportOpmlFile: (opts?: {
+    outputDir?: string;
+    reveal?: boolean;
+    selection?: { personalFeedIds?: string[]; showIds?: string[] };
+  }) =>
     rpc<{ path: string; fileName: string; bytes: number; feedCount: number; xml: string }>(
       "/rss/opml/export-file",
       opts ?? {}

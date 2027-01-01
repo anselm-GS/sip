@@ -1,6 +1,6 @@
 /**
  * [INPUT]: article_media::web_url 校验精选单集的音频地址。html_escape 解码去标签后的文本。article_media 解析附件、视频与响应式图片。wechat_mp 统一公众号链接。rss_xml 仅在标准解析失败时修复常见排版实体与未转义的 &。预览、订阅、刷新和简报共用 FeedBuffer，上限与入库一致。depends on reqwest::Client, roxmltree, sha2, regex, rss_db::{PersonalFeed, QiaomuSource, RssArticle}
- * [OUTPUT]: 精选列表和单篇详情兼容音频对象与旧版直链。RSS、Atom 和 JSON Feed 1.0/1.1 保留独立条目编号、音频和首个可用视频。精选目录同步仅写源信息，未读数由路由在文章入库后查询。全文提取保留视频和封面。已读写入由 router 决定。exports Qiaomu RSS public API fetchers, RSS/Atom/JSON Feed parser, OpmlImportReport, bounded batch refresh, and OPML 2.0/URL-list importer/exporter
+ * [OUTPUT]: OPML 导出包含个人 RSS/HTTP 动态与已订阅音视频节目（支持自定义节目名、两级分组与按选定 ID 过滤）。精选列表和单篇详情兼容音频对象与旧版直链。RSS、Atom 和 JSON Feed 1.0/1.1 保留独立条目编号、音频和首个可用视频。精选目录同步仅写源信息，未读数由路由在文章入库后查询。全文提取保留视频和封面。已读写入由 router 决定。exports Qiaomu RSS public API fetchers, RSS/Atom/JSON Feed parser, OpmlImportReport, OpmlExportFilter, bounded batch refresh, and OPML 2.0/URL-list importer/exporter
  * [POS]: 刷新全部时 8 路并行、同域名最多两路，公众号保持串行。未变化的订阅跳过下载或解析。订阅和预览共用解析边界。仅对已知 XML 杂质做一次容错。RSS 预览只回填本机有效收藏，写入交给 rss_bookmarks。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1710,30 +1710,139 @@ pub fn import_opml_into_db(state: &SipState, xml: &str) -> Result<usize> {
     Ok(import_opml_detailed(state, xml)?.added)
 }
 
-pub fn export_opml_with_count(state: &SipState) -> Result<(String, usize)> {
-    let (all_feeds, folders, parents) = {
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpmlExportFilter {
+    #[serde(default)]
+    pub personal_feed_ids: Vec<String>,
+    #[serde(default)]
+    pub show_ids: Vec<String>,
+}
+
+struct OpmlExportItem {
+    title: String,
+    url: String,
+    site_url: Option<String>,
+    group_name: String,
+}
+
+fn is_http_url(s: &str) -> bool {
+    let u = s.trim();
+    u.starts_with("http://") || u.starts_with("https://")
+}
+
+pub fn export_opml_filtered_with_count(
+    state: &SipState,
+    filter: Option<&OpmlExportFilter>,
+) -> Result<(String, usize)> {
+    let (all_feeds, folders, parents, show_groups, show_names) = {
         let db = state.rss_db.lock();
         (
             db.list_personal_feeds()?,
             db.list_feed_folders(),
             db.get_feed_folder_parents(),
+            db.get_media_show_groups(),
+            db.get_media_show_names(),
         )
     };
-    let feeds: Vec<PersonalFeed> = all_feeds
-        .into_iter()
-        .filter(|f| {
-            let u = f.url.trim();
-            u.starts_with("http://") || u.starts_with("https://")
-        })
-        .collect();
-    let feed_count = feeds.len();
+    let all_shows = {
+        let conn = state.subcast.db.lock();
+        subcast_core::db::list_shows(&conn)?
+    };
+
+    let feed_id_filter: Option<std::collections::HashSet<&str>> = filter.map(|f| {
+        f.personal_feed_ids
+            .iter()
+            .map(String::as_str)
+            .collect()
+    });
+    let show_id_filter: Option<std::collections::HashSet<&str>> = filter.map(|f| {
+        f.show_ids
+            .iter()
+            .map(String::as_str)
+            .collect()
+    });
+
+    let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut items: Vec<OpmlExportItem> = Vec::new();
+
+    for f in all_feeds {
+        if let Some(ref allowed) = feed_id_filter {
+            if !allowed.contains(f.id.as_str()) {
+                continue;
+            }
+        }
+        let url = f.url.trim();
+        if !is_http_url(url) {
+            continue;
+        }
+        if !seen_urls.insert(url.to_ascii_lowercase()) {
+            continue;
+        }
+        let title = f.title.trim();
+        items.push(OpmlExportItem {
+            title: if title.is_empty() {
+                url.to_string()
+            } else {
+                title.to_string()
+            },
+            url: url.to_string(),
+            site_url: f
+                .site_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| is_http_url(u))
+                .map(String::from),
+            group_name: f.group_name,
+        });
+    }
+
+    for s in all_shows {
+        if s.kind == "single" || s.id == subcast_core::model::SINGLE_SHOW_ID {
+            continue;
+        }
+        if let Some(ref allowed) = show_id_filter {
+            if !allowed.contains(s.id.as_str()) {
+                continue;
+            }
+        }
+        let url = s.feed_url.trim();
+        if !is_http_url(url) {
+            continue;
+        }
+        if !seen_urls.insert(url.to_ascii_lowercase()) {
+            continue;
+        }
+        let custom_title = show_names
+            .get(&s.id)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        let raw_title = s.title.trim();
+        let title = custom_title
+            .or_else(|| (!raw_title.is_empty()).then_some(raw_title))
+            .unwrap_or(url);
+        items.push(OpmlExportItem {
+            title: title.to_string(),
+            url: url.to_string(),
+            site_url: s
+                .link
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| is_http_url(u))
+                .map(String::from),
+            group_name: show_groups.get(&s.id).cloned().unwrap_or_default(),
+        });
+    }
+
+    let feed_count = items.len();
     let esc = |s: &str| {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;")
             .replace('"', "&quot;")
     };
-    let write_feed = |xml: &mut String, indent: &str, f: &PersonalFeed| {
+    let write_feed = |xml: &mut String, indent: &str, f: &OpmlExportItem| {
         let html_attr = f
             .site_url
             .as_deref()
@@ -1748,10 +1857,10 @@ pub fn export_opml_with_count(state: &SipState) -> Result<(String, usize)> {
         ));
     };
 
-    let mut by_group: std::collections::BTreeMap<String, Vec<PersonalFeed>> =
+    let mut by_group: std::collections::BTreeMap<String, Vec<OpmlExportItem>> =
         std::collections::BTreeMap::new();
-    let mut ungrouped: Vec<PersonalFeed> = Vec::new();
-    for f in feeds {
+    let mut ungrouped: Vec<OpmlExportItem> = Vec::new();
+    for f in items {
         let g = f.group_name.trim().to_string();
         if g.is_empty() {
             ungrouped.push(f);
@@ -1761,7 +1870,7 @@ pub fn export_opml_with_count(state: &SipState) -> Result<(String, usize)> {
     }
 
     let mut xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"2.0\">\n  <head><title>Sip · 细品 RSS 订阅</title></head>\n  <body>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"2.0\">\n  <head><title>Sip · 细品 订阅</title></head>\n  <body>\n",
     );
     let mut emitted_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
     for folder in &folders {
@@ -1823,6 +1932,10 @@ pub fn export_opml_with_count(state: &SipState) -> Result<(String, usize)> {
     }
     xml.push_str("  </body>\n</opml>\n");
     Ok((xml, feed_count))
+}
+
+pub fn export_opml_with_count(state: &SipState) -> Result<(String, usize)> {
+    export_opml_filtered_with_count(state, None)
 }
 
 pub fn export_opml_from_db(state: &SipState) -> Result<String> {
@@ -2238,6 +2351,153 @@ Convenience food rarely invites a second look once it leaves the freezer aisle.<
         assert!(exported.contains("https://example.com/one.xml"));
         assert!(exported.contains("https://example.org/feed.json"));
         assert!(!exported.contains("wechat-mp://"));
+        Ok(())
+    }
+
+    #[test]
+    fn export_opml_includes_media_shows_deduplicates_and_respects_filter() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = crate::test_state::make_test_state(dir.path());
+        {
+            let db = state.rss_db.lock();
+            db.create_feed_folder("AI")?;
+            db.create_feed_folder_with_parent("精选播客", Some("AI"))?;
+            db.upsert_personal_feed(&PersonalFeed {
+                id: "feed:blog".to_string(),
+                title: "Blog Feed".to_string(),
+                url: "https://example.com/blog.xml".to_string(),
+                group_name: "AI".to_string(),
+                site_url: Some("https://example.com".to_string()),
+                updated_at: 0,
+                last_error: None,
+                unread_count: 0,
+                feed_kind: "rss".to_string(),
+                platform: String::new(),
+                handle: String::new(),
+                avatar_url: None,
+                created_at: 0,
+                article_count: 0,
+                latest_published_ts: 0,
+            })?;
+            db.upsert_personal_feed(&PersonalFeed {
+                id: "feed:wx".to_string(),
+                title: "内部公众号".to_string(),
+                url: "wechat-mp://gh_internal".to_string(),
+                group_name: "AI".to_string(),
+                site_url: None,
+                updated_at: 0,
+                last_error: None,
+                unread_count: 0,
+                feed_kind: "rss".to_string(),
+                platform: String::new(),
+                handle: String::new(),
+                avatar_url: None,
+                created_at: 0,
+                article_count: 0,
+                latest_published_ts: 0,
+            })?;
+            db.upsert_personal_feed(&PersonalFeed {
+                id: "feed:dup".to_string(),
+                title: "Dup Podcast".to_string(),
+                url: "https://podcast.example.com/feed.xml".to_string(),
+                group_name: "".to_string(),
+                site_url: None,
+                updated_at: 0,
+                last_error: None,
+                unread_count: 0,
+                feed_kind: "rss".to_string(),
+                platform: String::new(),
+                handle: String::new(),
+                avatar_url: None,
+                created_at: 0,
+                article_count: 0,
+                latest_published_ts: 0,
+            })?;
+            db.set_media_show_group("show:pod", "精选播客")?;
+            db.set_media_show_name("show:pod", "自定义播客名")?;
+        }
+        {
+            let conn = state.subcast.db.lock();
+            subcast_core::db::upsert_show(
+                &conn,
+                &subcast_core::model::Show {
+                    id: "show:pod".to_string(),
+                    kind: "podcast".to_string(),
+                    title: "Original Pod".to_string(),
+                    feed_url: "https://pod.example.org/rss.xml".to_string(),
+                    link: Some("https://pod.example.org".to_string()),
+                    ..Default::default()
+                },
+            )?;
+            subcast_core::db::upsert_show(
+                &conn,
+                &subcast_core::model::Show {
+                    id: "show:yt".to_string(),
+                    kind: "youtube".to_string(),
+                    title: "YT Channel".to_string(),
+                    feed_url: "https://www.youtube.com/feeds/videos.xml?channel_id=UC123"
+                        .to_string(),
+                    link: Some("https://www.youtube.com/channel/UC123".to_string()),
+                    ..Default::default()
+                },
+            )?;
+            subcast_core::db::upsert_show(
+                &conn,
+                &subcast_core::model::Show {
+                    id: "show:dup".to_string(),
+                    kind: "podcast".to_string(),
+                    title: "Dup Show".to_string(),
+                    feed_url: "HTTPS://PODCAST.EXAMPLE.COM/feed.xml".to_string(),
+                    ..Default::default()
+                },
+            )?;
+            subcast_core::db::upsert_show(
+                &conn,
+                &subcast_core::model::Show {
+                    id: subcast_core::model::SINGLE_SHOW_ID.to_string(),
+                    kind: "single".to_string(),
+                    title: "Single Container".to_string(),
+                    feed_url: "https://single.example.com/feed.xml".to_string(),
+                    ..Default::default()
+                },
+            )?;
+        }
+
+        let (all_xml, all_count) = export_opml_with_count(&state)?;
+        assert_eq!(all_count, 4);
+        assert!(all_xml.contains("<title>Sip · 细品 订阅</title>"));
+        assert!(all_xml.contains("https://example.com/blog.xml"));
+        assert!(all_xml.contains("https://pod.example.org/rss.xml"));
+        assert!(all_xml.contains("自定义播客名"));
+        assert!(!all_xml.contains("Original Pod"));
+        assert!(all_xml.contains("https://www.youtube.com/feeds/videos.xml?channel_id=UC123"));
+        assert!(all_xml.contains("https://podcast.example.com/feed.xml"));
+        assert!(!all_xml.contains("Dup Show"));
+        assert!(!all_xml.contains("wechat-mp://"));
+        assert!(!all_xml.contains("single.example.com"));
+        let ai_pos = all_xml.find("text=\"AI\"").unwrap();
+        let child_pos = all_xml.find("text=\"精选播客\"").unwrap();
+        let pod_pos = all_xml.find("https://pod.example.org/rss.xml").unwrap();
+        assert!(ai_pos < child_pos && child_pos < pod_pos);
+
+        let filter = OpmlExportFilter {
+            personal_feed_ids: vec![],
+            show_ids: vec!["show:yt".to_string()],
+        };
+        let (sel_xml, sel_count) = export_opml_filtered_with_count(&state, Some(&filter))?;
+        assert_eq!(sel_count, 1);
+        assert!(sel_xml.contains("https://www.youtube.com/feeds/videos.xml?channel_id=UC123"));
+        assert!(!sel_xml.contains("https://example.com/blog.xml"));
+        assert!(!sel_xml.contains("https://pod.example.org/rss.xml"));
+        assert!(!sel_xml.contains("text=\"AI\""));
+
+        let empty_filter = OpmlExportFilter {
+            personal_feed_ids: vec!["missing".to_string()],
+            show_ids: vec![],
+        };
+        let (_empty_xml, empty_count) =
+            export_opml_filtered_with_count(&state, Some(&empty_filter))?;
+        assert_eq!(empty_count, 0);
         Ok(())
     }
 

@@ -208,9 +208,9 @@ SettingsAnkiCard.tsx: 注册搜索定位点 anki。AnkiConnect URL/deck configur
 SettingsSafariCard.tsx: 仅在 Mac 设置页查询启用状态。回到前台后刷新。仅由用户打开 Safari 设置。
 SettingsIntegrationsPanel.tsx: 先展示 Sip Chrome 扩展。Mac 再展示 Safari。乔木剪藏排在 Anki 前。MCP 工具列表异步加载时不推移它们。
 SettingsFeedsPanel.tsx: 复用 FeedGroups 与 SubscriptionManager，提供 860×620 订阅整理台与分组管理双标签弹窗（`FeedGroupDialog`）及设置页全类型订阅清单与 OPML / 订阅列表导入与文件导出。 Settings › Subscriptions & Folders CRUD panel.
-SubscriptionManager.tsx: 单行菜单分开显示订阅设置、来源链接和退订。更换筛选取消确认。失败项保持选中。仅成功且可恢复的项目进入撤销。跨模态订阅整理台组件（搜索、模态与平台筛选、24h新增/高频未读/已静默/异常沉寂智能筛选、多维排序、整行勾选、全选/反选、就近结果反馈、批量移组/新建分组/标已读/静默/确认退订与一键撤销恢复）。
-SubscriptionManagerParts.tsx: BatchAction 决定忙碌反馈。确认区提示不可撤销的订阅。SubscriptionManager 的单行视图（`SubscriptionRow`）、筛选项（`FilterChip`）与底部批量操作坞/撤销条（`SubscriptionBatchDock`）。
-subscriptionManagerModel.ts: createRowSearch 在筛选或排序变化后重建索引。输入只做匹配。SubscriptionManager 的纯数据建模、健康分桶与多维排序模块。
+SubscriptionManager.tsx: 单行菜单分开显示订阅设置、来源链接和退订。底部批量操作坞支持按勾选导出 OPML（RSS/HTTP 动态/音视频，跳过不支持项时就近提示）。更换筛选取消确认。失败项保持选中。仅成功且可恢复的项目进入撤销。跨模态订阅整理台组件（搜索、模态与平台筛选、24h新增/高频未读/已静默/异常沉寂智能筛选、多维排序、整行勾选、全选/反选、就近结果反馈、批量移组/导出 OPML/新建分组/标已读/静默/确认退订与一键撤销恢复）。
+SubscriptionManagerParts.tsx: BatchAction 决定忙碌反馈（含 `export` 导出 OPML）。确认区提示不可撤销的订阅。SubscriptionManager 的单行视图（`SubscriptionRow`）、筛选项（`FilterChip`）与底部批量操作坞/撤销条（`SubscriptionBatchDock`）。
+subscriptionManagerModel.ts: UnifiedSubRow 标记 `exportable`（HTTP 个人 RSS/动态与非 single 音视频节目）。createRowSearch 在筛选或排序变化后重建索引。输入只做匹配。SubscriptionManager 的纯数据建模、健康分桶与多维排序模块。
 SettingsObsidianPanel.tsx: 网页剪藏入口跳到外部连接。发现页可传入筛选后的文件夹。发现、侧栏「本地文件夹」和设置共用本地文件夹弹窗，支持连续添加多个 Obsidian 仓库或 Markdown 目录，选择后确认并按来源编辑别名和写入偏好。
 WeReadSettings.tsx: 按已确认的关联计数。按别名筛选已同步书目。书架弹窗与设置复用同步配置。列出暂停和隐藏的书并提供恢复。
 SettingsBrainMcpPanel.tsx: 诊断卡片提供一键「导出诊断包 (.zip)」并集成 Rearview 本地足迹账本（封闭词表计数、最近 5 条匿名路点与一键导出脱敏快照）。诊断卡片展示外部请求计数。展示回环连接和工具查询的实际结果。注册搜索定位点 mcp、doctor。先显示三项可复制示例。展开后显示全部工具。手动配置和测试默认收起。

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: SipShell、sipApi 与全类型订阅（乔木精选/RSS/动态/音视频/本地文件夹）合成数据。
- * [OUTPUT]: 用检索次数标记合成小红书笔记。区分中文标签、中文译名和英文节目。模拟多页博客检索和第二页失败。按需注入长节目清单与精选清单。模拟单条退订失败与重试、独立节目目录故障。隔离平台登录与推荐接口。模拟推荐断网和导出笔记失败。统计推荐书目读取和探针词触发的站外查询。模拟手动刷新、快播客、慢视频和频道故障。模拟移组失败、首次 RSS 退订失败和断网搜索。覆盖全局搜索慢响应与同词并发。为 SubscriptionManagement.test.tsx 提供离线隔离窗口，含多平台社交订阅与批量移组/标已读/退订/撤销模拟接口。
+ * [OUTPUT]: 隔离模拟 OPML 全量与按选定 ID 导出，不写入本机下载目录。用检索次数标记合成小红书笔记。区分中文标签、中文译名和英文节目。模拟多页博客检索和第二页失败。按需注入长节目清单与精选清单。模拟单条退订失败与重试、独立节目目录故障。隔离平台登录与推荐接口。模拟推荐断网和导出笔记失败。统计推荐书目读取和探针词触发的站外查询。模拟手动刷新、快播客、慢视频和频道故障。模拟移组失败、首次 RSS 退订失败和断网搜索。覆盖全局搜索慢响应与同词并发。为 SubscriptionManagement.test.tsx 提供离线隔离窗口，含多平台社交订阅与批量移组/标已读/退订/撤销模拟接口。
  * [POS]: 回归测试专用宿主入口，不读写本机数据库。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -722,6 +722,33 @@ sipApi.updateMediaShowMeta = async (p) => {
     }
   }
   return { shows, showGroups, folders };
+};
+
+sipApi.exportOpmlFile = async (opts) => {
+  const sel = opts?.selection;
+  const httpFeeds = personalList.filter((f) => /^https?:\/\//i.test(f.url.trim()));
+  const httpShows = shows.filter((s) => s.kind !== "single" && /^https?:\/\//i.test(s.feedUrl.trim()));
+  const pickedFeeds = sel
+    ? httpFeeds.filter((f) => (sel.personalFeedIds ?? []).includes(f.id))
+    : httpFeeds;
+  const pickedShows = sel
+    ? httpShows.filter((s) => (sel.showIds ?? []).includes(s.id))
+    : httpShows;
+  const feedCount = pickedFeeds.length + pickedShows.length;
+  const fileName = sel
+    ? "sip-subscriptions-selected-mock.opml"
+    : "sip-subscriptions-mock.opml";
+  const xml = `<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><body>${[
+    ...pickedFeeds.map((f) => `<outline type="rss" text="${f.title}" xmlUrl="${f.url}"/>`),
+    ...pickedShows.map((s) => `<outline type="rss" text="${s.title}" xmlUrl="${s.feedUrl}"/>`),
+  ].join("")}</body></opml>`;
+  return {
+    path: feedCount > 0 ? `/tmp/${fileName}` : "",
+    fileName: feedCount > 0 ? fileName : "",
+    bytes: feedCount > 0 ? xml.length : 0,
+    feedCount,
+    xml,
+  };
 };
 
 mount(() => (

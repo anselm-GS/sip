@@ -519,3 +519,29 @@ test("命令直达博主目录时不预取精选演讲", async () => {
   await app.type("id:command-input", "推荐调用数");
   await app.waitFor("text:演讲推荐 0 次");
 });
+
+test("订阅整理台支持按勾选导出音视频 OPML 并提示跳过不支持项", async () => {
+  using app = await open("./SubscriptionManagement.tsx", { platform: "macos", locale: "zh-CN" });
+  await app.setViewport(1180, 820);
+  await app.keyboard.press("mod+,");
+  await app.press("id:settings-nav-feeds");
+  await app.waitFor("id:sub-filter-all");
+
+  // 1. 仅选中音视频节目：显示「导出 OPML」，导出 1 项且保留勾选
+  await app.press("id:sub-check-show:show-1");
+  await app.waitFor("id:sub-batch-export-opml");
+  await app.press("id:sub-batch-export-opml");
+  await app.waitFor("id:sub-inline-feedback");
+  expect(app.shows("text:已导出 1 项至 sip-subscriptions-selected-mock.opml")).toBe(true);
+  expect(app.shows("id:sub-batch-export-opml")).toBe(true);
+
+  // 2. 同时选中乔木精选源：导出 1 项并明确提示跳过 1 项不支持 OPML
+  await app.press("id:sub-check-qiaomu:wechat-qiaomu");
+  await app.press("id:sub-batch-export-opml");
+  await app.waitFor("text:已导出 1 项（跳过 1 项不支持 OPML）");
+
+  // 3. 仅选中乔木精选源：隐藏「导出 OPML」按钮
+  await app.press("id:sub-check-show:show-1");
+  await app.wait(100);
+  expect(app.shows("id:sub-batch-export-opml")).toBe(false);
+});

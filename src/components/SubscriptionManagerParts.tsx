@@ -1,6 +1,6 @@
 /**
  * [INPUT]: subscriptionManagerModel 提供 UnifiedSubRow/UndoSnapshot 与辅助函数。appStore/FeedGroups/SocialAvatar/PlatformIcon/SipButton 提供操作原语。
- * [OUTPUT]: BatchAction 指定唯一忙碌按钮。撤销入口只显示可恢复项。exports FilterChip, RowGroupPicker, SubscriptionRow, SubscriptionBatchDock 与 DockMode。
+ * [OUTPUT]: BatchAction 指定唯一忙碌按钮（含批量导出 OPML）。撤销入口只显示可恢复项。exports FilterChip, RowGroupPicker, SubscriptionRow, SubscriptionBatchDock 与 DockMode。
  * [POS]: SubscriptionManager 的视图子组件集合，分离单行渲染与底部批量操作坞以保持单文件精简。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -20,6 +20,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Download,
   Ellipsis,
   Folder,
   Ico,
@@ -38,7 +39,7 @@ import {
   type UnifiedSubRow,
 } from "./subscriptionManagerModel";
 
-export type BatchAction = "move" | "read" | "mute" | "unsubscribe" | "subscribe";
+export type BatchAction = "move" | "read" | "mute" | "export" | "unsubscribe" | "subscribe";
 export type DockMode = "idle" | "new-folder" | "confirm-unsub";
 
 export function FilterChip(p: {
@@ -318,6 +319,7 @@ export function SubscriptionRow(p: SubscriptionRowProps) {
 export interface SubscriptionBatchDockProps {
   kindTab: () => SubscriptionFilterKind;
   selectedRows: () => UnifiedSubRow[];
+  selectedExportableCount: () => number;
   selectedReadableCount: () => number;
   selectedSocialCount: () => number;
   allSelectedSocialsMuted: () => boolean;
@@ -329,6 +331,7 @@ export interface SubscriptionBatchDockProps {
   undoBusy: () => boolean;
   onOpenMoveMenu: () => void;
   onRunMove: (group: string) => void;
+  onRunExportOpml: () => void;
   onRunMarkRead: () => void;
   onRunMuteToggle: () => void;
   onRequestUnsubscribe: () => void;
@@ -445,6 +448,19 @@ export function SubscriptionBatchDock(p: SubscriptionBatchDockProps) {
                         disabled={p.batchBusy}
                         onPress={p.onOpenMoveMenu}
                       />
+                      <If when={p.selectedExportableCount() > 0}>
+                        <SipButton
+                          testID="sub-batch-export-opml"
+                          size="xs"
+                          variant="secondary"
+                          icon={Download}
+                          label="导出 OPML"
+                          loadingLabel="导出中…"
+                          loading={() => p.action() === "export"}
+                          disabled={p.batchBusy}
+                          onPress={p.onRunExportOpml}
+                        />
+                      </If>
                       <If when={p.selectedReadableCount() > 0}>
                         <SipButton
                           testID="sub-batch-mark-read"

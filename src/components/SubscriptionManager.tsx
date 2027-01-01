@@ -1,6 +1,6 @@
 /**
  * [INPUT]: subscriptionManagerModel 提供纯数据建模与筛选排序。SubscriptionManagerParts 提供 FilterChip/SubscriptionRow/SubscriptionBatchDock。appStore 提供全模态订阅读写与批量操作。
- * [OUTPUT]: 单行菜单分开显示订阅设置、来源链接和退订。批量操作互斥，按操作显示进度。搜索变更撤销确认。仅成功项计入撤销，失败项保留勾选。exports SubscriptionManager 跨模态订阅整理台（搜索、模态/平台/状态筛选、多维排序、整行勾选、全选/反选、就近结果反馈、批量移组/新建分组/标已读/静默/确认退订与一键撤销）。
+ * [OUTPUT]: 单行菜单分开显示订阅设置、来源链接和退订。批量操作坞支持导出所选订阅的 OPML（RSS/HTTP 动态/音视频）。批量操作互斥，按操作显示进度。搜索变更撤销确认。仅成功项计入撤销，失败项保留勾选。exports SubscriptionManager 跨模态订阅整理台（搜索、模态/平台/状态筛选、多维排序、整行勾选、全选/反选、就近结果反馈、批量移组/导出 OPML/新建分组/标已读/静默/确认退订与一键撤销）。
  * [POS]: 供 FeedGroupDialog（弹出工作台）与 SettingsFeedsSection（设置内嵌）共同复用的核心批量整理组件。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -15,6 +15,7 @@ import {
   createFeedFolder,
   deleteMediaShowById,
   deletePersonalFeedById,
+  exportSelectedOpmlToFile,
   feedFolders,
   folderParents,
   mediaShowGroups,
@@ -192,6 +193,9 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
   });
   const selectedReadableIds = computed(() =>
     selectedRows().filter((r) => r.kind !== "show" && r.subscribed).map((r) => r.id)
+  );
+  const selectedExportableRows = computed(() =>
+    selectedRows().filter((r) => r.exportable && r.subscribed)
   );
 
   function changeSearch(value: string) {
@@ -381,6 +385,36 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
       const ok = await batchMuteSocialFeeds(ids, nextMuted);
       if (ok) flashFeedback(nextMuted ? `已静默 ${ids.length} 项` : `已恢复 ${ids.length} 项红点`);
       else flashFeedback("未能更新静默状态，请重试", true);
+    } finally {
+      action.set(null);
+    }
+  }
+
+  async function runBatchExportOpml() {
+    if (batchBusy()) return;
+    const chosen = selectedRows();
+    const exportable = selectedExportableRows();
+    if (exportable.length === 0) {
+      flashFeedback("所选订阅中暂无支持 OPML 导出的项", true);
+      return;
+    }
+    const personalFeedIds = exportable
+      .filter((r) => r.kind === "rss" || r.kind === "social")
+      .map((r) => r.id);
+    const showIds = exportable.filter((r) => r.kind === "show").map((r) => r.id);
+    action.set("export");
+    try {
+      const res = await exportSelectedOpmlToFile({ personalFeedIds, showIds });
+      if (res.ok) {
+        const skipped = chosen.length - exportable.length;
+        flashFeedback(
+          skipped > 0
+            ? `已导出 ${res.feedCount} 项（跳过 ${skipped} 项不支持 OPML）`
+            : `已导出 ${res.feedCount} 项至 ${res.fileName}`
+        );
+      } else {
+        flashFeedback(res.error || "导出失败，请重试", true);
+      }
     } finally {
       action.set(null);
     }
@@ -734,6 +768,7 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
       <SubscriptionBatchDock
         kindTab={kindTab}
         selectedRows={selectedRows}
+        selectedExportableCount={() => selectedExportableRows().length}
         selectedReadableCount={() => selectedReadableIds().length}
         selectedSocialCount={() => selectedSocialIds().length}
         allSelectedSocialsMuted={allSelectedSocialsMuted}
@@ -745,6 +780,7 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
         undoBusy={undoBusy}
         onOpenMoveMenu={openBatchMoveMenu}
         onRunMove={(g) => void runBatchMove(g)}
+        onRunExportOpml={() => void runBatchExportOpml()}
         onRunMarkRead={() => void runBatchMarkRead()}
         onRunMuteToggle={() => void runBatchMuteToggle()}
         onRequestUnsubscribe={requestBatchUnsubscribe}
