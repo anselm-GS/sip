@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on nsh primitives (computed, effect, openUrl, Scroll, signal, Text, View), SipDialog, SipButton, DiscoverPrimitives (DiscoverFilterInput), Icons, i18n, appStore (openSingleUrlInReader)
- * [OUTPUT]: exports LuminaryArchiveContentModal — clean editorial SipDialog modal for viewing cached/live Chinese deep-read Markdown articles and searchable timestamped video transcripts
+ * [OUTPUT]: exports LuminaryArchiveContentModal — clean editorial SipDialog modal for viewing selectable cached/live Chinese deep-read Markdown articles and searchable timestamped video transcripts
  * [POS]: Overlay reader modal invoked from LuminaryArchiveMediaPanel
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -121,7 +121,7 @@ export function LuminaryArchiveContentModal(props: {
       <View testID="luminary-archive-modal" class="gap-4 p-6" style={{ maxHeight: 740 }}>
         {/* Header */}
         <View class="flex-row items-start justify-between gap-4 border-b border-border/70 pb-3">
-          <View class="flex-1 min-w-0 gap-1">
+          <View selectable class="flex-1 min-w-0 gap-1">
             <Text class="text-[19px] font-semibold text-foreground leading-snug">
               {props.loading()
                 ? "加载中…"
@@ -207,7 +207,7 @@ export function LuminaryArchiveContentModal(props: {
             </If>
 
             <If when={!props.loading() && !props.error() && props.content()?.mode === "deepread"}>
-              <View class="gap-3.5">
+              <View selectable class="gap-3.5">
                 <Each of={markdownBlocks()}>
                   {(blk) => (
                     <If
@@ -259,7 +259,7 @@ export function LuminaryArchiveContentModal(props: {
             </If>
 
             <If when={!props.loading() && !props.error() && props.content()?.mode === "transcript"}>
-              <View class="gap-1.5">
+              <View selectable class="gap-1.5">
                 <Each of={filteredSegments()}>
                   {(seg) => (
                     <View

@@ -163,3 +163,77 @@ test("人物消歧与一键补全：李小龙候选锁定、隐藏空动态栏�
   await app.waitFor("id:luminary-book-card-0");
   await app.waitFor("text:截拳道之道");
 });
+
+test("人物页面各 Tab 与精读弹窗文字均支持拖选复制，且可点条目仍正常响应点击", async () => {
+  using app = await open("./LuminariesFixture.tsx", {
+    platform: "macos",
+    locale: "zh-CN",
+    width: 1200,
+    height: 860,
+  });
+
+  async function expectSelectableCopy(selector: string, expectedSubstr: string) {
+    const box = app.layout(selector);
+    expect(box).not.toBeNull();
+    // app.drag starts at the center of selector; drag left to the left edge and copy.
+    const dx = -Math.max(40, Math.round(box!.width * 0.5));
+    await app.drag(selector, { x: dx, y: 0 }, { hold: 20 });
+    await app.keyboard.press("mod+c");
+    const clip = app.clipboard() ?? "";
+    expect(clip.length).toBeGreaterThan(0);
+    expect(clip).toContain(expectedSubstr);
+  }
+
+  await app.waitFor("id:luminary-open-sam-altman");
+  await app.press("id:luminary-open-sam-altman");
+  await app.waitFor("id:luminary-profile-view");
+
+  // Masthead tagline
+  await expectSelectableCopy("text:OpenAI CEO · 通用人工智能时代的核心推手", "通用人工智能");
+
+  // Tab 1 (Wiki): key-facts metrics & biography narrative
+  await app.waitFor("id:luminary-panel-wiki");
+  await expectSelectableCopy("text:YC 前总裁", "YC");
+  await expectSelectableCopy(
+    "text:山姆·奥特曼 19 岁从斯坦福辍学创业，2014 年接任 YC 总裁。",
+    "斯坦福",
+  );
+
+  // Tab 2 (Media archive): episode title/summary selectable
+  await app.press("id:luminary-tab-media");
+  await app.waitFor("id:luminary-archive-open-0");
+  await expectSelectableCopy("id:luminary-archive-open-0", "AGI");
+
+  // Tab 3 (Books): book title & blurb
+  await app.press("id:luminary-tab-books");
+  await app.waitFor("id:luminary-book-card-0");
+  await expectSelectableCopy("text:基于百余位亲历者访谈撰写的深度传记。", "亲历者");
+
+  // Tab 4 (Feed): X post, Bluesky post, and Blog RSS post
+  await app.press("id:luminary-tab-feed");
+  await app.waitFor("id:luminary-feed-panel-x");
+  await expectSelectableCopy("text:这是人工智能发展的紧迫时刻。", "人工智能");
+  await app.press("id:luminary-feed-tab-bluesky");
+  await app.waitFor("id:luminary-feed-panel-bluesky");
+  await expectSelectableCopy("text:关于算力与能源的精彩对谈。", "算力");
+  await expectSelectableCopy("text:温和奇点", "温和");
+
+  // Tab 5 (Quotes & Predictions): prediction claim & pull quote
+  await app.press("id:luminary-tab-quotes");
+  await app.waitFor("id:luminary-panel-quotes");
+  await expectSelectableCopy("text:YC 将在五年内每年投资 716 家公司。", "五年内");
+  await expectSelectableCopy("text:复利是商业世界里最接近魔法的力量。", "商业世界");
+
+  // Archive deepread modal body
+  await app.press("id:fixture-open-archive-modal");
+  await app.waitFor("id:luminary-archive-modal");
+  await expectSelectableCopy("text:这是一篇测试用的中文精读段落。", "精读");
+  await app.press("id:luminary-archive-modal-close");
+  await app.waitUntil(() => !app.shows("id:luminary-archive-modal"));
+
+  // Click-to-open still works on selectable media episode row
+  await app.press("id:luminary-tab-media");
+  await app.waitFor("id:luminary-archive-open-0");
+  await app.press("id:luminary-archive-open-0");
+  await app.waitUntil(() => (app.texts("id:fixture-preview-url")[0] ?? "").length > 0);
+});

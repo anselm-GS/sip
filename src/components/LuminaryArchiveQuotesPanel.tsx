@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on nsh primitives (computed, effect, openUrl, signal, Text, View), DiscoverPrimitives (DiscoverFilterInput), SipButton, Icons, i18n, store/luminaries
- * [OUTPUT]: exports LuminaryArchiveQuotesPanel — Tab 4 (语录与预言) featuring Economist-style prediction/promise tracker (no left accent bars) and searchable bilingual pull-quote archive with pagination
+ * [OUTPUT]: exports LuminaryArchiveQuotesPanel — Tab 4 (语录与预言) featuring Economist-style prediction/promise tracker (no left accent bars), selectable scoreboard/predictions/quotes, and searchable bilingual pull-quote archive with pagination
  * [POS]: Tab 4 (语录与预言) body inside LuminaryProfileView when a person has archiveSources
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -192,7 +192,7 @@ export function LuminaryArchiveQuotesPanel(props: {
             const total = () => Math.max(1, predCounts().kept + predCounts().late + predCounts().missed + predCounts().open);
             const pct = (n: number) => `${Math.round((n / total()) * 100)}%`;
             return (
-              <View class="rounded-2xl border border-border/75 bg-card p-5 gap-3.5">
+              <View selectable class="rounded-2xl border border-border/75 bg-card p-5 gap-3.5">
                 <View class="flex-row items-stretch">
                   <View class="flex-1 min-w-0 pr-3 gap-0.5 border-r border-border/55">
                     <Text class="text-[10.5px] font-semibold tracking-wider text-emerald-700 dark:text-emerald-300">
@@ -318,49 +318,51 @@ export function LuminaryArchiveQuotesPanel(props: {
                     testID={`luminary-pred-row-${idx()}`}
                     class="rounded-2xl border border-border/70 bg-card px-5 py-4 gap-2.5"
                   >
-                    <View class="flex-row items-center justify-between gap-2 flex-wrap">
-                      <View class="flex-row items-center gap-2 flex-wrap">
-                        <View class={st.bg}>
-                          <Text class={st.fg}>{st.label}</Text>
+                    <View selectable class="gap-2.5">
+                      <View class="flex-row items-center justify-between gap-2 flex-wrap">
+                        <View class="flex-row items-center gap-2 flex-wrap">
+                          <View class={st.bg}>
+                            <Text class={st.fg}>{st.label}</Text>
+                          </View>
+                          <If when={Boolean(p().topic)}>
+                            <Text class="text-[11.5px] font-medium text-muted-foreground">
+                              {p().topic}
+                            </Text>
+                          </If>
+                          <If when={p().isAuto}>
+                            <Text class="text-[10.5px] text-muted-foreground/75">自动抽取</Text>
+                          </If>
                         </View>
-                        <If when={Boolean(p().topic)}>
-                          <Text class="text-[11.5px] font-medium text-muted-foreground">
-                            {p().topic}
-                          </Text>
-                        </If>
-                        <If when={p().isAuto}>
-                          <Text class="text-[10.5px] text-muted-foreground/75">自动抽取</Text>
-                        </If>
+                        <View class="flex-row items-center gap-2">
+                          <If when={Boolean(p().saidDate)}>
+                            <Text class="text-[11.5px] tabular-nums text-muted-foreground">
+                              {p().saidDate}
+                            </Text>
+                          </If>
+                          <If when={Boolean(p().deadline)}>
+                            <Text class="text-[11.5px] tabular-nums text-muted-foreground">
+                              → {t("luminaries.predictionsDeadline")} {p().deadline}
+                            </Text>
+                          </If>
+                        </View>
                       </View>
-                      <View class="flex-row items-center gap-2">
-                        <If when={Boolean(p().saidDate)}>
-                          <Text class="text-[11.5px] tabular-nums text-muted-foreground">
-                            {p().saidDate}
-                          </Text>
-                        </If>
-                        <If when={Boolean(p().deadline)}>
-                          <Text class="text-[11.5px] tabular-nums text-muted-foreground">
-                            → {t("luminaries.predictionsDeadline")} {p().deadline}
-                          </Text>
-                        </If>
-                      </View>
+
+                      <Text class="text-[14px] font-medium leading-relaxed text-foreground">
+                        {p().claimZh || p().claimEn}
+                      </Text>
+
+                      <If when={Boolean(p().quoteEn && p().quoteEn !== p().claimZh)}>
+                        <Text class="text-[12.5px] leading-relaxed text-muted-foreground">
+                          “{p().quoteEn}”
+                        </Text>
+                      </If>
+
+                      <If when={Boolean(p().outcomeZh || p().outcomeEn)}>
+                        <Text class="text-[12.5px] leading-relaxed text-foreground/80">
+                          {t("luminaries.predictionsOutcome")}：{p().outcomeZh || p().outcomeEn}
+                        </Text>
+                      </If>
                     </View>
-
-                    <Text class="text-[14px] font-medium leading-relaxed text-foreground">
-                      {p().claimZh || p().claimEn}
-                    </Text>
-
-                    <If when={Boolean(p().quoteEn && p().quoteEn !== p().claimZh)}>
-                      <Text class="text-[12.5px] leading-relaxed text-muted-foreground">
-                        “{p().quoteEn}”
-                      </Text>
-                    </If>
-
-                    <If when={Boolean(p().outcomeZh || p().outcomeEn)}>
-                      <Text class="text-[12.5px] leading-relaxed text-foreground/80">
-                        {t("luminaries.predictionsOutcome")}：{p().outcomeZh || p().outcomeEn}
-                      </Text>
-                    </If>
 
                     <If when={Boolean(p().sourceUrl)}>
                       <View
@@ -477,7 +479,7 @@ export function LuminaryArchiveQuotesPanel(props: {
                           testID={`luminary-quote-row-${absIdx()}`}
                           class="flex-1 min-w-0 rounded-2xl border border-border/70 bg-card p-5 justify-between gap-3"
                         >
-                          <View class="gap-2">
+                          <View selectable class="gap-2">
                             <Text
                               style={{ fontSize: 30, lineHeight: 24, fontWeight: "700" }}
                               class="text-sip-accent/35"
@@ -494,10 +496,12 @@ export function LuminaryArchiveQuotesPanel(props: {
                             </If>
                           </View>
                           <View class="flex-row items-center justify-between gap-2 pt-2.5 border-t border-border/50 flex-wrap">
-                            <Text class="text-[11px] tabular-nums text-muted-foreground line-clamp-1 flex-1 min-w-0">
-                              {q().dateStr || (q().year ? String(q().year) : "")}
-                              {q().sourceTitle ? ` · ${q().sourceTitle}` : ""}
-                            </Text>
+                            <View selectable class="flex-1 min-w-0">
+                              <Text class="text-[11px] tabular-nums text-muted-foreground line-clamp-1">
+                                {q().dateStr || (q().year ? String(q().year) : "")}
+                                {q().sourceTitle ? ` · ${q().sourceTitle}` : ""}
+                              </Text>
+                            </View>
                             <If when={Boolean(q().sourceUrl)}>
                               <View
                                 role="button"

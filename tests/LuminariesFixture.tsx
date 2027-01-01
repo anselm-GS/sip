@@ -1,18 +1,19 @@
 /**
  * [INPUT]: Renders DiscoverLuminariesTab and LuminaryProfileView with deterministic in-memory sipApi stubs.
- * [OUTPUT]: Isolated test fixture for Luminaries.test.tsx (zero disk/network side effects).
+ * [OUTPUT]: Isolated test fixture for Luminaries.test.tsx (zero disk/network side effects), including archive modal preview trigger and last-opened preview URL indicator.
  * [POS]: Test fixture in tests/
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import "../src/store/firstTouch";
 import "../src/store/briefingVideo";
-import { mount, Scroll, Text, View } from "nsh";
+import { mount, Scroll, signal, Text, View } from "nsh";
 import { sipApi } from "../src/api/client";
 import { DiscoverLuminariesTab } from "../src/components/DiscoverLuminariesTab";
+import { LuminaryArchiveContentModal } from "../src/components/LuminaryArchiveModal";
 import { LuminaryProfileView } from "../src/components/LuminaryProfileView";
-import { activeChannel } from "../src/store/appStore";
+import { activeChannel, previewSession } from "../src/store/appStore";
 import { followedLuminaries, luminariesList } from "../src/store/luminaries";
-import type { LuminaryDetail, LuminaryItem, LuminarySummary } from "../src/types";
+import type { LuminaryArchiveContent, LuminaryDetail, LuminaryItem, LuminarySummary } from "../src/types";
 import { applySipUiLanguage } from "../src/utils/i18n";
 import { applySipAppearance } from "../src/utils/tokens";
 
@@ -857,6 +858,8 @@ Object.assign(sipApi, {
 });
 
 export function LuminariesFixtureApp() {
+  const modalOpen = signal(false);
+  const modalContent = signal<LuminaryArchiveContent | null>(null);
   return (
     <View class="flex-1 bg-background">
       <If
@@ -869,8 +872,36 @@ export function LuminariesFixtureApp() {
       >
         <LuminaryProfileView />
       </If>
+      <View
+        testID="fixture-open-archive-modal"
+        role="button"
+        style={{ position: "absolute", left: 4, bottom: 4, width: 20, height: 20, opacity: 0.01 }}
+        onPress={() => {
+          modalContent.set({
+            mode: "deepread",
+            title: "Sam Altman on AGI and Board Saga",
+            titleZh: "Lex Fridman #419：董事会风波与 AGI",
+            markdown: "# 董事会风波复盘\n\n这是一篇测试用的中文精读段落。",
+            segments: [],
+            videoUrl: "https://www.youtube.com/watch?v=jvqFAi7vkBc",
+            sourceUrl: "https://example.com/ep/1/index.md",
+            cached: true,
+          });
+          modalOpen.set(true);
+        }}
+      />
+      <LuminaryArchiveContentModal
+        open={modalOpen}
+        loading={() => false}
+        error={() => null}
+        content={modalContent}
+        onClose={() => modalOpen.set(false)}
+      />
       <View testID="fixture-followed-count" style={{ position: "absolute", opacity: 0, pointerEvents: "none" }}>
         <Text>{String(followedLuminaries().length + luminariesList().length * 0)}</Text>
+      </View>
+      <View testID="fixture-preview-url" style={{ position: "absolute", opacity: 0, pointerEvents: "none" }}>
+        <Text>{previewSession()?.url ?? ""}</Text>
       </View>
     </View>
   );

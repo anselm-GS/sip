@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on nsh primitives (colorScheme, computed, effect, Image, openUrl, Scroll, signal, Text, View, WebView), Menu from "nsh/desktop", appStore (activeChannel, openAiArtifactModal, openDiscoverPage, openSettingsPage, openSingleUrlInReader, sidebarVisible), bookStore (bookServer), store/luminaries, LuminaryModals, PlatformIcon, SipButton, SipTooltip, Icons, i18n, tokens (activeThemePalette, SIP_ACCENT), aiArtifacts (buildArtifactCanvasHtml, AiArtifact)
- * [OUTPUT]: exports LuminaryProfileView — publication-grade monograph profile inspired by The New Yorker / The Economist / The Atlantic: serif masthead, fixed platform icon+name bar, 4 crisp underline tabs (人物百科 / 动态与文章 / 访谈与视频 / 相关书籍), Economist-style metric ribbon, native Mermaid visual map with AI rewrite, FxEmbed X card + X cookie latest 5 + Blog RSS latest 5 + Bluesky top mentions + influential essays, screening room with multi-source switching, and book jacket gallery with one-click in-app book search
+ * [OUTPUT]: exports LuminaryProfileView — publication-grade monograph profile inspired by The New Yorker / The Economist / The Atlantic: serif masthead, fixed platform icon+name bar, 4 crisp underline tabs (人物百科 / 动态与文章 / 访谈与视频 / 相关书籍), selectable readable text across masthead and all tabs, Economist-style metric ribbon, native Mermaid visual map with AI rewrite, FxEmbed X card + X cookie latest 5 + Blog RSS latest 5 + Bluesky top mentions + influential essays, screening room with multi-source switching, and book jacket gallery with one-click in-app book search
  * [POS]: Full-width Studio view inside SipShell when activeChannel().mode === "luminary"
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -255,7 +255,7 @@ function TakeawayBulletList(props: { items: string[] }) {
   const clean = () => props.items.map(stripBulletPrefix).filter(Boolean);
   return (
     <If when={clean().length > 0}>
-      <View class="rounded-xl bg-muted/30 px-4 py-3 gap-2">
+      <View selectable class="rounded-xl bg-muted/30 px-4 py-3 gap-2">
         <Each of={clean()}>
           {(pt) => {
             const spans = () => parseBoldSpans(pt());
@@ -355,7 +355,7 @@ function BookJacketCard(props: { book: LuminaryBook; index: number }) {
 
       {/* Book Editorial Metadata */}
       <View class="flex-1 min-w-0 justify-between gap-2.5">
-        <View class="gap-1.5">
+        <View selectable class="gap-1.5">
           <View class="flex-row items-center gap-1.5 flex-wrap">
             <View
               class={
@@ -526,7 +526,7 @@ function MediaScreeningRow(props: { item: LuminaryItem; hero?: boolean }) {
         {/* Right Editorial Column */}
         <View class="flex-1 min-w-0 gap-2">
           <View class="flex-row items-center justify-between gap-2">
-            <View class="flex-row items-center gap-1.5 flex-wrap flex-1 min-w-0">
+            <View selectable class="flex-row items-center gap-1.5 flex-wrap flex-1 min-w-0">
               <If when={isHero()}>
                 <View class="rounded-full bg-foreground px-2.5 py-0.5">
                   <Text class="text-[10px] font-semibold tracking-wider text-background">
@@ -593,6 +593,7 @@ function MediaScreeningRow(props: { item: LuminaryItem; hero?: boolean }) {
           {/* Clickable title, original subtitle, and summary directly open Sip player */}
           <View
             testID={`luminary-open-item-${it().id}`}
+            selectable
             role="button"
             accessibilityLabel={it().titleZh || it().title}
             onPress={() => void openLuminaryItemInSip(it())}
@@ -656,7 +657,7 @@ function EssayRow(props: { item: LuminaryItem }) {
       testID={`luminary-item-${it().id}`}
       class="py-4 px-2 rounded-xl border-b border-border/50 flex-row items-start justify-between gap-5 hover:bg-muted/20"
     >
-      <View style={{ width: 78, flexShrink: 0 }} class="pt-0.5 gap-0.5">
+      <View selectable style={{ width: 78, flexShrink: 0 }} class="pt-0.5 gap-0.5">
         <If when={Boolean(it().publishedYear)}>
           <Text class="text-[12.5px] font-semibold tabular-nums text-sip-accent">
             {it().publishedYear}
@@ -666,7 +667,7 @@ function EssayRow(props: { item: LuminaryItem }) {
           <Text class="text-[11px] tabular-nums text-muted-foreground">{it().duration}</Text>
         </If>
       </View>
-      <View class="flex-1 min-w-0 gap-1">
+      <View selectable class="flex-1 min-w-0 gap-1">
         <If when={Boolean(it().authorOrHost)}>
           <Text class="text-[11px] font-medium text-muted-foreground">{it().authorOrHost}</Text>
         </If>
@@ -1050,32 +1051,34 @@ export function LuminaryProfileView() {
                       />
                     </View>
                     <View class="flex-1 min-w-0 gap-2">
-                      <View class="flex-row items-center gap-2 flex-wrap">
-                        <Text class="text-[11px] font-semibold tracking-widest text-sip-accent">
-                          {domainLabel(d().domain)}
-                        </Text>
-                        <Text class="text-[11px] text-muted-foreground">·</Text>
-                        <Text class="text-[11px] font-medium tracking-wider text-muted-foreground">
-                          {d().origin === "custom"
-                            ? t("luminaries.statusCustom")
-                            : d().status === "classic"
-                              ? t("luminaries.statusClassic")
-                              : t("luminaries.statusActive")}
-                        </Text>
-                      </View>
-                      <View class="flex-row items-baseline gap-3.5 flex-wrap">
-                        <Text class="text-[38px] leading-[44px] font-semibold text-foreground">
-                          {d().name}
-                        </Text>
-                        <If when={d().nameEn && d().nameEn !== d().name}>
-                          <Text class="text-[16px] tracking-wide text-muted-foreground">
-                            {d().nameEn}
+                      <View selectable class="gap-2">
+                        <View class="flex-row items-center gap-2 flex-wrap">
+                          <Text class="text-[11px] font-semibold tracking-widest text-sip-accent">
+                            {domainLabel(d().domain)}
                           </Text>
-                        </If>
+                          <Text class="text-[11px] text-muted-foreground">·</Text>
+                          <Text class="text-[11px] font-medium tracking-wider text-muted-foreground">
+                            {d().origin === "custom"
+                              ? t("luminaries.statusCustom")
+                              : d().status === "classic"
+                                ? t("luminaries.statusClassic")
+                                : t("luminaries.statusActive")}
+                          </Text>
+                        </View>
+                        <View class="flex-row items-baseline gap-3.5 flex-wrap">
+                          <Text class="text-[38px] leading-[44px] font-semibold text-foreground">
+                            {d().name}
+                          </Text>
+                          <If when={d().nameEn && d().nameEn !== d().name}>
+                            <Text class="text-[16px] tracking-wide text-muted-foreground">
+                              {d().nameEn}
+                            </Text>
+                          </If>
+                        </View>
+                        <Text class="text-[15.5px] leading-[24px] text-foreground/82">
+                          {d().tagline}
+                        </Text>
                       </View>
-                      <Text class="text-[15.5px] leading-[24px] text-foreground/82">
-                        {d().tagline}
-                      </Text>
                       {/* Fixed Platform Icon + Name Strip */}
                       <If when={(d().officialSources ?? []).length > 0}>
                         <View testID="luminary-official-sources" class="flex-row flex-wrap items-center gap-2 pt-1.5">
@@ -1146,7 +1149,7 @@ export function LuminaryProfileView() {
                         testID="luminary-enrich-prompt-card"
                         class="rounded-2xl border border-border/70 bg-muted/40 px-5 py-4 flex-row items-center justify-between gap-4 flex-wrap"
                       >
-                        <View class="gap-1 flex-1 min-w-0">
+                        <View selectable class="gap-1 flex-1 min-w-0">
                           <Text class="text-[14.5px] font-semibold text-foreground">
                             {t("luminaries.enrichPromptTitle")}
                           </Text>
@@ -1171,7 +1174,7 @@ export function LuminaryProfileView() {
 
                     {/* Economist-style 4-column Key-Facts Ledger */}
                     <If when={(d().dossier?.metrics ?? []).length > 0}>
-                      <View class="border-t-2 border-foreground/80 border-b border-border/75 py-4 flex-row items-stretch">
+                      <View selectable class="border-t-2 border-foreground/80 border-b border-border/75 py-4 flex-row items-stretch">
                         <Each of={d().dossier!.metrics.slice(0, 4)}>
                           {(m, i) => (
                             <View
@@ -1191,7 +1194,7 @@ export function LuminaryProfileView() {
 
                     {/* Opening Pull-Quote Monolith (zero left accent bar) */}
                     <If when={Boolean(d().signatureQuote)}>
-                      <View class="rounded-2xl border border-border/60 bg-muted/25 px-8 py-6 gap-1.5">
+                      <View selectable class="rounded-2xl border border-border/60 bg-muted/25 px-8 py-6 gap-1.5">
                         <Text
                           style={{ fontSize: 34, lineHeight: 24, fontWeight: "700" }}
                           class="text-sip-accent/35"
@@ -1226,150 +1229,152 @@ export function LuminaryProfileView() {
                         )}
                       />
 
-                      {/* Magazine Standfirst */}
-                      <If when={Boolean(d().dossier?.featureLead)}>
-                        <Text class="text-[18px] leading-[30px] font-medium text-foreground">
-                          {d().dossier!.featureLead}
-                        </Text>
-                      </If>
+                      <View selectable class="gap-4">
+                        {/* Magazine Standfirst */}
+                        <If when={Boolean(d().dossier?.featureLead)}>
+                          <Text class="text-[18px] leading-[30px] font-medium text-foreground">
+                            {d().dossier!.featureLead}
+                          </Text>
+                        </If>
 
-                      {/* Opening Narrative Paragraphs */}
-                      <View class="gap-4">
-                        <Each
-                          of={
-                            (d().dossier?.summary ?? []).length > 0
-                              ? d().dossier!.summary
-                              : [d().bio]
-                          }
-                        >
-                          {(para) => (
-                            <Text class="text-[16px] leading-[30px] text-foreground/86">
-                              {para()}
-                            </Text>
-                          )}
-                        </Each>
-                      </View>
+                        {/* Opening Narrative Paragraphs */}
+                        <View class="gap-4">
+                          <Each
+                            of={
+                              (d().dossier?.summary ?? []).length > 0
+                                ? d().dossier!.summary
+                                : [d().bio]
+                            }
+                          >
+                            {(para) => (
+                              <Text class="text-[16px] leading-[30px] text-foreground/86">
+                                {para()}
+                              </Text>
+                            )}
+                          </Each>
+                        </View>
 
-                      {/* Opening Editorial Photo Plate */}
-                      <If when={!featureExpanded() && Boolean(d().dossier?.featureChapters?.[0]?.imageUrl)}>
-                        {() => {
-                          const first = () => d().dossier!.featureChapters![0];
-                          const broken = signal(false);
-                          return (
-                            <If when={!broken()}>
-                              <View class="gap-2.5 pt-2">
-                                <View
-                                  role="button"
-                                  onPress={() => openImageLightbox([first().imageUrl!], 0)}
-                                  style={{ cursor: "pointer", height: 380 }}
-                                  class="w-full rounded-2xl overflow-hidden border border-border/70 bg-muted/40 hover:opacity-95 active:opacity-85"
-                                >
-                                  <Image
-                                    src={first().imageUrl!}
-                                    class="w-full h-full object-cover"
-                                    onError={() => broken.set(true)}
-                                  />
-                                </View>
-                                <If when={Boolean(first().imageCaption)}>
-                                  <View class="flex-row items-baseline gap-2.5 pb-2 border-b border-border/45">
-                                    <Text class="text-[10px] font-semibold tracking-widest text-sip-accent">
-                                      FIG. 01
-                                    </Text>
-                                    <Text class="text-[12px] leading-[18px] text-muted-foreground flex-1 min-w-0">
-                                      {first().imageCaption}
-                                    </Text>
+                        {/* Opening Editorial Photo Plate */}
+                        <If when={!featureExpanded() && Boolean(d().dossier?.featureChapters?.[0]?.imageUrl)}>
+                          {() => {
+                            const first = () => d().dossier!.featureChapters![0];
+                            const broken = signal(false);
+                            return (
+                              <If when={!broken()}>
+                                <View class="gap-2.5 pt-2">
+                                  <View
+                                    role="button"
+                                    onPress={() => openImageLightbox([first().imageUrl!], 0)}
+                                    style={{ cursor: "pointer", height: 380 }}
+                                    class="w-full rounded-2xl overflow-hidden border border-border/70 bg-muted/40 hover:opacity-95 active:opacity-85"
+                                  >
+                                    <Image
+                                      src={first().imageUrl!}
+                                      class="w-full h-full object-cover"
+                                      onError={() => broken.set(true)}
+                                    />
                                   </View>
-                                </If>
-                              </View>
-                            </If>
-                          );
-                        }}
-                      </If>
-
-                      {/* Full Illustrated Feature Chapters */}
-                      <If when={featureExpanded() && (d().dossier?.featureChapters ?? []).length > 0}>
-                        <View testID="luminary-wiki-full-feature" class="gap-9 pt-2">
-                          <Each of={d().dossier!.featureChapters!}>
-                            {(ch, cIdx) => {
-                              const imgBroken = signal(false);
-                              return (
-                                <View class="gap-4 pt-6 border-t border-border/60">
-                                  <View class="gap-1.5">
-                                    <Text class="text-[10.5px] font-semibold tracking-widest text-sip-accent">
-                                      {`CHAPTER ${String(cIdx() + 1).padStart(2, "0")}`}
-                                    </Text>
-                                    <Text class="text-[21px] leading-[30px] font-semibold text-foreground">
-                                      {ch().heading}
-                                    </Text>
-                                    <If when={Boolean(ch().lead)}>
-                                      <Text class="text-[14px] leading-[22px] text-muted-foreground">
-                                        {ch().lead}
+                                  <If when={Boolean(first().imageCaption)}>
+                                    <View class="flex-row items-baseline gap-2.5 pb-2 border-b border-border/45">
+                                      <Text class="text-[10px] font-semibold tracking-widest text-sip-accent">
+                                        FIG. 01
                                       </Text>
-                                    </If>
-                                  </View>
+                                      <Text class="text-[12px] leading-[18px] text-muted-foreground flex-1 min-w-0">
+                                        {first().imageCaption}
+                                      </Text>
+                                    </View>
+                                  </If>
+                                </View>
+                              </If>
+                            );
+                          }}
+                        </If>
 
-                                  <View class="gap-4">
-                                    <Each of={ch().paragraphs ?? []}>
-                                      {(para) => (
-                                        <Text class="text-[16px] leading-[30px] text-foreground/88">
-                                          {para()}
+                        {/* Full Illustrated Feature Chapters */}
+                        <If when={featureExpanded() && (d().dossier?.featureChapters ?? []).length > 0}>
+                          <View testID="luminary-wiki-full-feature" class="gap-9 pt-2">
+                            <Each of={d().dossier!.featureChapters!}>
+                              {(ch, cIdx) => {
+                                const imgBroken = signal(false);
+                                return (
+                                  <View class="gap-4 pt-6 border-t border-border/60">
+                                    <View class="gap-1.5">
+                                      <Text class="text-[10.5px] font-semibold tracking-widest text-sip-accent">
+                                        {`CHAPTER ${String(cIdx() + 1).padStart(2, "0")}`}
+                                      </Text>
+                                      <Text class="text-[21px] leading-[30px] font-semibold text-foreground">
+                                        {ch().heading}
+                                      </Text>
+                                      <If when={Boolean(ch().lead)}>
+                                        <Text class="text-[14px] leading-[22px] text-muted-foreground">
+                                          {ch().lead}
                                         </Text>
-                                      )}
-                                    </Each>
-                                  </View>
-
-                                  <If when={Boolean(ch().imageUrl) && !imgBroken()}>
-                                    <View class="gap-2.5 pt-1">
-                                      <View
-                                        role="button"
-                                        onPress={() => openImageLightbox([ch().imageUrl!], 0)}
-                                        style={{ cursor: "pointer", height: 380 }}
-                                        class="w-full rounded-2xl overflow-hidden border border-border/70 bg-muted/40 hover:opacity-95 active:opacity-85"
-                                      >
-                                        <Image
-                                          src={ch().imageUrl!}
-                                          class="w-full h-full object-cover"
-                                          onError={() => imgBroken.set(true)}
-                                        />
-                                      </View>
-                                      <If when={Boolean(ch().imageCaption)}>
-                                        <View class="flex-row items-baseline gap-2.5 pb-2 border-b border-border/45">
-                                          <Text class="text-[10px] font-semibold tracking-widest text-sip-accent">
-                                            {`FIG. ${String(cIdx() + 1).padStart(2, "0")}`}
-                                          </Text>
-                                          <Text class="text-[12px] leading-[18px] text-muted-foreground flex-1 min-w-0">
-                                            {ch().imageCaption}
-                                          </Text>
-                                        </View>
                                       </If>
                                     </View>
-                                  </If>
 
-                                  <If when={Boolean(ch().pullQuote)}>
-                                    <View
-                                      testID={`luminary-feature-quote-${cIdx()}`}
-                                      class="rounded-2xl border border-border/55 bg-muted/25 px-8 py-5 gap-1"
-                                    >
-                                      <Text
-                                        style={{ fontSize: 28, lineHeight: 20, fontWeight: "700" }}
-                                        class="text-sip-accent/35"
-                                      >
-                                        “
-                                      </Text>
-                                      <Text class="text-[17.5px] leading-[29px] font-medium text-foreground">
-                                        {ch().pullQuote}
-                                      </Text>
+                                    <View class="gap-4">
+                                      <Each of={ch().paragraphs ?? []}>
+                                        {(para) => (
+                                          <Text class="text-[16px] leading-[30px] text-foreground/88">
+                                            {para()}
+                                          </Text>
+                                        )}
+                                      </Each>
                                     </View>
-                                  </If>
-                                </View>
-                              );
-                            }}
-                          </Each>
-                          <Text class="text-[12px] text-muted-foreground pt-3 border-t border-border/50">
-                            {t("luminaries.wikiEditorialCredit")}
-                          </Text>
-                        </View>
-                      </If>
+
+                                    <If when={Boolean(ch().imageUrl) && !imgBroken()}>
+                                      <View class="gap-2.5 pt-1">
+                                        <View
+                                          role="button"
+                                          onPress={() => openImageLightbox([ch().imageUrl!], 0)}
+                                          style={{ cursor: "pointer", height: 380 }}
+                                          class="w-full rounded-2xl overflow-hidden border border-border/70 bg-muted/40 hover:opacity-95 active:opacity-85"
+                                        >
+                                          <Image
+                                            src={ch().imageUrl!}
+                                            class="w-full h-full object-cover"
+                                            onError={() => imgBroken.set(true)}
+                                          />
+                                        </View>
+                                        <If when={Boolean(ch().imageCaption)}>
+                                          <View class="flex-row items-baseline gap-2.5 pb-2 border-b border-border/45">
+                                            <Text class="text-[10px] font-semibold tracking-widest text-sip-accent">
+                                              {`FIG. ${String(cIdx() + 1).padStart(2, "0")}`}
+                                            </Text>
+                                            <Text class="text-[12px] leading-[18px] text-muted-foreground flex-1 min-w-0">
+                                              {ch().imageCaption}
+                                            </Text>
+                                          </View>
+                                        </If>
+                                      </View>
+                                    </If>
+
+                                    <If when={Boolean(ch().pullQuote)}>
+                                      <View
+                                        testID={`luminary-feature-quote-${cIdx()}`}
+                                        class="rounded-2xl border border-border/55 bg-muted/25 px-8 py-5 gap-1"
+                                      >
+                                        <Text
+                                          style={{ fontSize: 28, lineHeight: 20, fontWeight: "700" }}
+                                          class="text-sip-accent/35"
+                                        >
+                                          “
+                                        </Text>
+                                        <Text class="text-[17.5px] leading-[29px] font-medium text-foreground">
+                                          {ch().pullQuote}
+                                        </Text>
+                                      </View>
+                                    </If>
+                                  </View>
+                                );
+                              }}
+                            </Each>
+                            <Text class="text-[12px] text-muted-foreground pt-3 border-t border-border/50">
+                              {t("luminaries.wikiEditorialCredit")}
+                            </Text>
+                          </View>
+                        </If>
+                      </View>
 
                       {/* Expand / Collapse Illustrated Feature Bar */}
                       <If when={(d().dossier?.featureChapters ?? []).length > 0}>
@@ -1420,7 +1425,7 @@ export function LuminaryProfileView() {
                         <If
                           when={Boolean(bookServer()?.baseUrl)}
                           else={
-                            <View class="rounded-2xl bg-muted/30 p-5 gap-1.5">
+                            <View selectable class="rounded-2xl bg-muted/30 p-5 gap-1.5">
                               <Text class="text-[12.5px] font-medium text-muted-foreground">
                                 {d().dossier?.mermaidTitle}
                               </Text>
@@ -1467,7 +1472,7 @@ export function LuminaryProfileView() {
                     <If when={(d().dossier?.mentalModels ?? []).length > 0}>
                       <View class="gap-4">
                         <SectionEyebrow num="03" title={t("luminaries.wikiModels")} />
-                        <View class="gap-3.5">
+                        <View selectable class="gap-3.5">
                           <Each of={chunkRows(d().dossier!.mentalModels, 2)}>
                             {(row, rowIdx) => (
                               <View class="flex-row gap-3.5">
@@ -1500,7 +1505,7 @@ export function LuminaryProfileView() {
                     <If when={(d().timeline ?? []).length > 0}>
                       <View class="gap-3">
                         <SectionEyebrow num="04" title={t("luminaries.wikiTimeline")} />
-                        <View class="rounded-2xl border border-border/70 bg-card px-5 py-2">
+                        <View selectable class="rounded-2xl border border-border/70 bg-card px-5 py-2">
                           <Each of={d().timeline}>
                             {(node, idx) => (
                               <View
@@ -1531,9 +1536,11 @@ export function LuminaryProfileView() {
                       <View testID="luminary-starter-guide" class="gap-3.5">
                         <View class="gap-1">
                           <SectionEyebrow num="05" title={t("luminaries.featuredHeading")} />
-                          <Text class="text-[12.5px] text-muted-foreground pt-0.5">
-                            {t("luminaries.starterGuideHint")}
-                          </Text>
+                          <View selectable>
+                            <Text class="text-[12.5px] text-muted-foreground pt-0.5">
+                              {t("luminaries.starterGuideHint")}
+                            </Text>
+                          </View>
                         </View>
                         <View class="rounded-2xl border border-border/70 bg-card px-4 py-1">
                           <Each of={featuredPicks()}>
@@ -1610,7 +1617,7 @@ export function LuminaryProfileView() {
                                         </If>
                                       </View>
                                     </If>
-                                    <View class="flex-1 min-w-0 gap-1">
+                                    <View selectable class="flex-1 min-w-0 gap-1">
                                       <View class="flex-row items-center gap-1.5 flex-wrap">
                                         <Text class="text-[11px] font-semibold text-sip-accent">
                                           {it().mediaType === "video"
@@ -1682,7 +1689,7 @@ export function LuminaryProfileView() {
                             {t("luminaries.themesTitle")}
                           </Text>
                         </View>
-                        <View class="gap-3">
+                        <View selectable class="gap-3">
                           <Each of={chunkRows(archiveSummary()?.themes ?? [], 2)}>
                             {(row) => (
                               <View class="flex-row gap-4">
@@ -1779,6 +1786,7 @@ export function LuminaryProfileView() {
                                     : "text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-300";
                               return (
                                 <View
+                                  selectable
                                   role="button"
                                   onPress={() => void openLuminaryArticleUrlInSip(d().id, es().url, es().titleZh || es().title)}
                                   style={{ cursor: "pointer" }}
@@ -1849,7 +1857,7 @@ export function LuminaryProfileView() {
                                     >
                                       <View class="flex-row items-center gap-3 flex-1 min-w-0">
                                         <Ico icon={BookOpen} size={15} class={SIP_ACCENT.text} />
-                                        <View class="flex-1 min-w-0 gap-0.5">
+                                        <View selectable class="flex-1 min-w-0 gap-0.5">
                                           <Text class="text-[14px] font-semibold text-foreground line-clamp-1">
                                             {bk().title}
                                           </Text>
@@ -1885,7 +1893,7 @@ export function LuminaryProfileView() {
                                   >
                                     <View class="flex-row items-center gap-3 flex-1 min-w-0">
                                       <Ico icon={FileText} size={15} class="text-muted-foreground" />
-                                      <View class="flex-1 min-w-0 gap-0.5">
+                                      <View selectable class="flex-1 min-w-0 gap-0.5">
                                         <Text class="text-[14px] font-medium text-foreground line-clamp-1">
                                           {art().title}
                                         </Text>
@@ -2030,7 +2038,7 @@ export function LuminaryProfileView() {
                                   <View class="rounded-2xl bg-muted/35 p-4 flex-row items-center justify-between gap-4">
                                     <View class="flex-row items-center gap-3 flex-1 min-w-0">
                                       <PlatformIcon platform="x" size={20} variant="badge" />
-                                      <View class="flex-1 min-w-0 gap-0.5">
+                                      <View selectable class="flex-1 min-w-0 gap-0.5">
                                         <View class="flex-row items-center gap-2 flex-wrap">
                                           <Text class="text-[14px] font-semibold text-foreground">
                                             {xp().name}
@@ -2104,6 +2112,7 @@ export function LuminaryProfileView() {
                                               post().textZh !== (post().text || post().title);
                                             return (
                                               <View
+                                                selectable
                                                 role="button"
                                                 onPress={() =>
                                                   void openLuminaryArticleUrlInSip(
@@ -2177,6 +2186,7 @@ export function LuminaryProfileView() {
                                             showBilingual() && Boolean(bp().textZh) && bp().textZh !== bp().text;
                                           return (
                                             <View
+                                              selectable
                                               role="button"
                                               onPress={() => {
                                                 if (bp().url) void openUrl(bp().url);
@@ -2256,7 +2266,7 @@ export function LuminaryProfileView() {
                                   style={{ cursor: "pointer" }}
                                   class="py-4 px-2 rounded-xl border-b border-border/50 flex-row items-start justify-between gap-5 hover:bg-muted/20 active:opacity-80"
                                 >
-                                  <View style={{ width: 88, flexShrink: 0 }} class="pt-0.5 gap-0.5">
+                                  <View selectable style={{ width: 88, flexShrink: 0 }} class="pt-0.5 gap-0.5">
                                     <Text class="text-[11.5px] font-semibold tabular-nums text-sip-accent">
                                       {formatShortDate(bp().publishedAt) || bp().sourceName}
                                     </Text>
@@ -2266,7 +2276,7 @@ export function LuminaryProfileView() {
                                       </Text>
                                     </If>
                                   </View>
-                                  <View class="flex-1 min-w-0 gap-1">
+                                  <View selectable class="flex-1 min-w-0 gap-1">
                                     <Text class="text-[16.5px] leading-[23px] font-semibold text-foreground">
                                       {hasTitleZh() ? bp().titleZh : bp().title}
                                     </Text>
@@ -2498,7 +2508,7 @@ export function LuminaryProfileView() {
                                         </If>
                                       </View>
                                       <View class="flex-1 min-w-0 justify-between gap-1.5">
-                                        <View class="gap-1">
+                                        <View selectable class="gap-1">
                                           <Text class="text-[14.5px] leading-[20px] font-semibold text-foreground line-clamp-2">
                                             {mb().titleZh || mb().title}
                                           </Text>
@@ -2587,7 +2597,7 @@ export function LuminaryProfileView() {
                                           />
                                         </If>
                                       </View>
-                                      <View class="flex-1 min-w-0 gap-1 justify-center">
+                                      <View selectable class="flex-1 min-w-0 gap-1 justify-center">
                                         <Text class="text-[14.5px] leading-[20px] font-semibold text-foreground line-clamp-1">
                                           {mv().titleZh || mv().title}
                                         </Text>

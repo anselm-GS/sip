@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on nsh primitives (computed, effect, Image, openUrl, signal, Text, View), DiscoverPrimitives (DiscoverFilterInput), SipButton, Icons, i18n, store/luminaries, appStore (subscribeSmart), LuminaryArchiveModal
- * [OUTPUT]: exports LuminaryArchiveMediaPanel — full-archive screening room with FTS5/CJK search, picks/all toggle, year pills, sort control, pagination, and deep-read / timestamped transcript modal launcher
+ * [OUTPUT]: exports LuminaryArchiveMediaPanel — full-archive screening room with FTS5/CJK search, picks/all toggle, year pills, sort control, pagination, selectable episode metadata/title/summary, and deep-read / timestamped transcript modal launcher
  * [POS]: Tab 3 (全集访谈) body inside LuminaryProfileView when a person has archiveSources
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -383,7 +383,7 @@ export function LuminaryArchiveMediaPanel(props: {
                     {/* Metadata & Direct-Open Actions */}
                     <View class="flex-1 min-w-0 gap-2">
                       <View class="flex-row items-center justify-between gap-2">
-                        <View class="flex-row items-center gap-1.5 flex-wrap flex-1 min-w-0">
+                        <View selectable class="flex-row items-center gap-1.5 flex-wrap flex-1 min-w-0">
                           <If when={isHero()}>
                             <View class="rounded-full bg-foreground px-2.5 py-0.5">
                               <Text class="text-[10px] font-semibold tracking-wider text-background">
@@ -429,6 +429,7 @@ export function LuminaryArchiveMediaPanel(props: {
                       {/* Clickable Title + Subtitle + Description opens Sip Player directly */}
                       <View
                         testID={`luminary-archive-open-${idx()}`}
+                        selectable
                         role="button"
                         accessibilityLabel={ep().titleZh || ep().title}
                         onPress={openEp}
