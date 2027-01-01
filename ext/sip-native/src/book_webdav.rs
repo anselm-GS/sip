@@ -1102,11 +1102,18 @@ pub async fn run_sync_with_client(
         && v2_report.updated_book_states == 0;
     report.summary = format_report_summary(&report);
     if cfg.scopes.podcast_continuity {
-        let p=crate::podcast_exchange::run(state,client,cfg.scopes.podcast_lessons).await?;
-        let changed=p.positions+p.captions+p.studies+p.lessons;
-        if changed>0 {report.up_to_date=false;report.app.podcast_changed_local=true;}
-        let summary=format!("播客 · 其他设备 {} 台，本机 {} 集，收到断点 {}、字幕 {}、精读 {}、待查看问答 {}，跳过 {} 项",p.peers,p.sent,p.positions,p.captions,p.studies,p.lessons,p.skipped);
-        report.summary=if books_up_to_date && !app_had_activity {summary}else{format!("{} · {}",report.summary,summary)};
+        match crate::podcast_exchange::run(state,client,cfg.scopes.podcast_lessons).await {
+            Ok(p) => {
+                let changed=p.positions+p.captions+p.studies+p.lessons;
+                if changed>0 {report.up_to_date=false;report.app.podcast_changed_local=true;}
+                let summary=format!("播客 · 其他设备 {} 台，本机 {} 集，收到断点 {}、字幕 {}、精读 {}、待查看问答 {}，跳过 {} 项",p.peers,p.sent,p.positions,p.captions,p.studies,p.lessons,p.skipped);
+                report.summary=if books_up_to_date && !app_had_activity {summary}else{format!("{} · {}",report.summary,summary)};
+            }
+            Err(e) if crate::sync_v2::is_cloud_downloading_err(&e) => {
+                report.app.pending_cloud_downloads += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     if let Some((n,confirmed))=reading {
@@ -1115,6 +1122,20 @@ pub async fn run_sync_with_client(
         if let Some(received)=confirmed {
             report.summary.insert_str(0, if received {"另一台设备已接收本机阅读位置 · "} else {"阅读位置已存到云盘，等待其他设备确认 · "});
         }
+    }
+
+    if report.app.pending_cloud_downloads > 0 {
+        let n = report.app.pending_cloud_downloads;
+        let note = if report.summary == "已是最新" {
+            format!("{n} 份云端文件正在由 iCloud 下载，稍后自动补齐")
+        } else {
+            format!("另有 {n} 份云端文件下载中，稍后自动补齐")
+        };
+        report.summary = if report.summary == "已是最新" {
+            note
+        } else {
+            format!("{} · {note}", report.summary)
+        };
     }
 
     // Bump index.json app_revision when any app domain pushed changes so other devices invalidate their 1-HEAD fast path

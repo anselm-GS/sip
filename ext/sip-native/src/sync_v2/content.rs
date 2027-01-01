@@ -190,6 +190,7 @@ pub(super) async fn sync_v2_transcripts(
     // Merge remote transcript indexes and pull missing/better blobs
     let mut merged_index = local_index.clone();
     let mut remote_candidates: Vec<SyncedTranscriptRef> = Vec::new();
+    let mut candidate_pids: Vec<&str> = Vec::new();
     for (pid, manifest, _) in peer_manifests {
         if !domain_changed_on_peer(pid, manifest, DOMAIN_TRANSCRIPTS_INDEX, peer_marks, force_scan)
         {
@@ -206,6 +207,7 @@ pub(super) async fn sync_v2_transcripts(
         else {
             continue;
         };
+        candidate_pids.push(pid.as_str());
         for r in remote.entries.values() {
             remote_candidates.push(r.clone());
         }
@@ -261,7 +263,14 @@ pub(super) async fn sync_v2_transcripts(
         if !need_pull || !is_v2_blob_path(&rref.blob_path) || !rref.blob_path.starts_with("_sip/v2/blobs/transcripts/") {
             continue;
         }
-        let Some(rblob) = fetch_gz_domain::<TranscriptBlob>(client, &rref.blob_path).await? else {
+        let Some(rblob) = fetch_gz_domain_or_defer::<TranscriptBlob>(
+            client,
+            &rref.blob_path,
+            &candidate_pids,
+            peer_mismatch,
+        )
+        .await?
+        else {
             continue;
         };
         let final_blob = if let Some(lblob) = local_blobs
@@ -1441,7 +1450,14 @@ pub(super) async fn sync_v2_clips(
             {
                 continue;
             }
-            if let Some(blob) = fetch_gz_domain::<ClipBlob>(client, &r.blob_path).await? {
+            if let Some(blob) = fetch_gz_domain_or_defer::<ClipBlob>(
+                client,
+                &r.blob_path,
+                &[pid.as_str()],
+                peer_mismatch,
+            )
+            .await?
+            {
                 let aid = format!("clip-{}", &sha256_hex(blob.key.as_bytes())[..12]);
                 let has_rewrite = !blob.markdown.is_empty();
                 let has_translation = !blob.translation_md.is_empty();
@@ -1684,6 +1700,7 @@ pub(super) async fn sync_v2_episode_artifacts(
 
     let mut merged_index = local_index.clone();
     let mut remote_refs: Vec<SyncedEpisodeArtifactRef> = Vec::new();
+    let mut ep_artifact_pids: Vec<&str> = Vec::new();
     for (pid, manifest, _) in peer_manifests {
         if !domain_changed_on_peer(
             pid,
@@ -1705,6 +1722,7 @@ pub(super) async fn sync_v2_episode_artifacts(
         else {
             continue;
         };
+        ep_artifact_pids.push(pid.as_str());
         remote_refs.extend(remote.entries.values().cloned());
         merged_index = merge_episode_artifacts_index(&merged_index, &remote);
     }
@@ -1744,7 +1762,13 @@ pub(super) async fn sync_v2_episode_artifacts(
         {
             continue;
         }
-        let Some(rblob) = fetch_gz_domain::<EpisodeArtifactBlob>(client, &rref.blob_path).await?
+        let Some(rblob) = fetch_gz_domain_or_defer::<EpisodeArtifactBlob>(
+            client,
+            &rref.blob_path,
+            &ep_artifact_pids,
+            peer_mismatch,
+        )
+        .await?
         else {
             continue;
         };
@@ -2074,6 +2098,7 @@ pub(super) async fn sync_v2_article_artifacts(
 
     let mut merged_index = local_index.clone();
     let mut remote_refs: Vec<SyncedArticleArtifactRef> = Vec::new();
+    let mut art_artifact_pids: Vec<&str> = Vec::new();
     for (pid, manifest, _) in peer_manifests {
         if !domain_changed_on_peer(
             pid,
@@ -2095,6 +2120,7 @@ pub(super) async fn sync_v2_article_artifacts(
         else {
             continue;
         };
+        art_artifact_pids.push(pid.as_str());
         remote_refs.extend(remote.entries.values().cloned());
         merged_index = merge_article_artifacts_index(&merged_index, &remote);
     }
@@ -2134,7 +2160,13 @@ pub(super) async fn sync_v2_article_artifacts(
         {
             continue;
         }
-        let Some(rblob) = fetch_gz_domain::<ArticleArtifactBlob>(client, &rref.blob_path).await?
+        let Some(rblob) = fetch_gz_domain_or_defer::<ArticleArtifactBlob>(
+            client,
+            &rref.blob_path,
+            &art_artifact_pids,
+            peer_mismatch,
+        )
+        .await?
         else {
             continue;
         };

@@ -1909,6 +1909,7 @@ export interface AppSyncReport {
   clipsSynced?: number;
   aiConfigSynced?: boolean;
   v2DevicesSeen?: number;
+  pendingCloudDownloads?: number;
   subscriptionsChangedLocal: boolean;
   mediaShowsChangedLocal: boolean;
   readingStateChangedLocal: boolean;

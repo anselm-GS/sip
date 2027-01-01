@@ -67,6 +67,8 @@ pub struct SyncV2Report {
     pub ai_config_synced: bool,
     pub keys_synced: usize,
     pub pushed: bool,
+    #[serde(default)]
+    pub pending_cloud_downloads: usize,
 }
 
 impl SyncV2Report {
@@ -81,6 +83,9 @@ impl SyncV2Report {
         app.memory_synced |= self.memory_synced;
         app.settings_synced |= self.settings_synced;
         app.ai_config_synced |= self.ai_config_synced;
+        app.pending_cloud_downloads = app
+            .pending_cloud_downloads
+            .max(self.pending_cloud_downloads);
         if self.keys_synced > 0 {
             app.ai_config_synced = true;
         }
@@ -197,12 +202,27 @@ async fn ensure_v2_dirs(client: &SyncTransport, device_id: &str) -> Result<()> {
 pub(super) struct PeerSyncHealth {
     pub unverified: HashSet<String>,
     pub corrupt: BTreeMap<String, String>,
+    pub pending_downloads: usize,
 }
 
 impl PeerSyncHealth {
     pub fn should_skip_mark(&self, pid: &str) -> bool {
         self.unverified.contains(pid) || self.corrupt.contains_key(pid)
     }
+
+    pub fn defer_downloading(&mut self, pids: &[&str]) {
+        self.pending_downloads += 1;
+        for pid in pids {
+            if !pid.is_empty() {
+                self.unverified.insert((*pid).to_string());
+            }
+        }
+    }
+}
+
+pub(crate) fn is_cloud_downloading_err(err: &anyhow::Error) -> bool {
+    let s = err.to_string();
+    s.contains("正在下载同步文件") || s.contains("正在下载最新文件") || s.contains("云盘正在下载")
 }
 
 async fn fetch_snapshot_or_skip<T: DeserializeOwned>(
@@ -219,7 +239,15 @@ async fn fetch_snapshot_or_skip<T: DeserializeOwned>(
         return Err(anyhow!("设备清单缺少同步文件摘要"));
     };
     let path = device_domain_path(pid, domain);
-    let mut bytes = client.get_bytes(&path).await?.map(|(data, _)| data);
+    let mut bytes = match client.get_bytes(&path).await {
+        Ok(res) => res.map(|(data, _)| data),
+        Err(e) if is_cloud_downloading_err(&e) => {
+            eprintln!("[sip-sync-v2] peer={pid} domain={domain} still downloading; deferring");
+            peer_health.defer_downloading(&[pid]);
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     let first_err = match decode_snapshot(bytes.as_deref(), expected) {
         Ok(val) => return Ok(Some(val)),
         Err(e) => e,
@@ -289,7 +317,15 @@ async fn fetch_book_notes_or_skip(
         return Ok(None);
     }
     let npath = device_book_notes_path(pid, book_hash);
-    let mut bytes = client.get_bytes(&npath).await?.map(|(data, _)| data);
+    let mut bytes = match client.get_bytes(&npath).await {
+        Ok(res) => res.map(|(data, _)| data),
+        Err(e) if is_cloud_downloading_err(&e) => {
+            eprintln!("[sip-sync-v2] peer={pid} book_note={book_hash} still downloading; deferring");
+            peer_health.defer_downloading(&[pid]);
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     let first_err = match decode_snapshot(bytes.as_deref(), expected) {
         Ok(val) => return Ok(Some(val)),
         Err(e) => e,
@@ -374,6 +410,23 @@ async fn fetch_gz_domain<T: DeserializeOwned>(
         return Ok(None);
     }
     Ok(decode_json_gz::<T>(&bytes, MAX_DECOMPRESSED_BYTES).ok())
+}
+
+pub(super) async fn fetch_gz_domain_or_defer<T: DeserializeOwned>(
+    client: &SyncTransport,
+    rel_path: &str,
+    peer_pids: &[&str],
+    peer_health: &mut PeerSyncHealth,
+) -> Result<Option<T>> {
+    match fetch_gz_domain::<T>(client, rel_path).await {
+        Ok(v) => Ok(v),
+        Err(e) if is_cloud_downloading_err(&e) => {
+            eprintln!("[sip-sync-v2] blob={rel_path} still downloading; deferring");
+            peer_health.defer_downloading(peer_pids);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn stage_gz_if_changed<T: Serialize>(
@@ -540,6 +593,7 @@ pub async fn run_sync_v2(
         }
     };
     let mut peer_manifests: Vec<(String, DeviceManifest, Option<String>)> = Vec::new();
+    let mut pre_pending_downloads = 0usize;
     for entry in device_entries {
         if !entry.is_dir {
             continue;
@@ -562,7 +616,15 @@ pub async fn run_sync_v2(
                 }
             }
         }
-        let Some((bytes, etag)) = client.get_bytes(&mpath).await? else {
+        let Some((bytes, etag)) = (match client.get_bytes(&mpath).await {
+            Ok(res) => res,
+            Err(e) if is_cloud_downloading_err(&e) => {
+                eprintln!("[sip-sync-v2] peer={pid} manifest still downloading; deferring");
+                pre_pending_downloads += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }) else {
             continue;
         };
         let manifest = serde_json::from_slice::<DeviceManifest>(&bytes)
@@ -962,10 +1024,30 @@ pub async fn run_sync_v2(
     save_clock(state, &clock);
     save_peer_marks(state, &peer_marks);
     save_own_hashes(state, &own_hashes);
+    report.pending_cloud_downloads = peer_mismatch.pending_downloads + pre_pending_downloads;
     if let Some((_, msg)) = peer_mismatch.corrupt.iter().next() {
         return Err(anyhow!("{msg}"));
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod cloud_defer_tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_cloud_downloading_errors() {
+        assert!(is_cloud_downloading_err(&anyhow!(
+            "iCloud 正在下载同步文件，请稍后重试"
+        )));
+        assert!(is_cloud_downloading_err(&anyhow!(
+            "iCloud 正在下载最新文件，请稍后重试"
+        )));
+        assert!(is_cloud_downloading_err(&anyhow!(
+            "云盘正在下载同步文件，请稍后重试"
+        )));
+        assert!(!is_cloud_downloading_err(&anyhow!("无法读取设备清单")));
+    }
 }
 
 fn domain_changed_on_peer(

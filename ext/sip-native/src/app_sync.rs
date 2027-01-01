@@ -116,6 +116,8 @@ pub struct AppSyncReport {
     pub ai_config_synced: bool,
     #[serde(default)]
     pub v2_devices_seen: usize,
+    #[serde(default)]
+    pub pending_cloud_downloads: usize,
     pub subscriptions_changed_local: bool,
     pub media_shows_changed_local: bool,
     pub reading_state_changed_local: bool,

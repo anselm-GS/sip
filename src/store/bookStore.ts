@@ -337,6 +337,8 @@ export function scheduleWebDavAutoSync(delayMs = 5000) {
   }, delayMs);
 }
 
+let cloudDownloadRetryCount = 0;
+
 export async function syncWebDavNow(manual = true) {
   if (webDavSyncing()) return null;
   await waitForPendingBookProgressSave();
@@ -367,16 +369,15 @@ export async function syncWebDavNow(manual = true) {
     if (res.report.app) {
       void reloadAfterCloudSync(res.report.app);
     }
-    const appHadLocalPull = Boolean(
-      res.report.app &&
-        (res.report.app.subscriptionsChangedLocal ||
-          res.report.app.mediaShowsChangedLocal ||
-          res.report.app.readingStateChangedLocal ||
-          res.report.app.highlightsChangedLocal ||
-          res.report.app.vocabChangedLocal ||
-          res.report.app.memoryChangedLocal ||
-          res.report.app.settingsChangedLocal)
-    );
+    const pendingDl = res.report.app?.pendingCloudDownloads ?? 0;
+    if (pendingDl > 0) {
+      if (cloudDownloadRetryCount < 4) {
+        cloudDownloadRetryCount += 1;
+        scheduleWebDavAutoSync(15_000);
+      }
+    } else {
+      cloudDownloadRetryCount = 0;
+    }
     if (manual) {
       notify(`云同步完成：${res.report.summary}`);
     }
