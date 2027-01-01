@@ -12,7 +12,10 @@ import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import {
   activeTasks,
+  clearOptimisticTask,
   notify,
+  pushOptimisticModelDownloadTask,
+  refreshActiveTasksNow,
   settingsSubTab,
   unifiedSettings,
 } from "../store/appStore";
@@ -172,11 +175,16 @@ export function SettingsAsrSection() {
     }
   }
 
-  async function triggerModelDownload(modelId: string) {
+  async function triggerModelDownload(modelId: string, modelName?: string) {
+    const taskId = `model:${modelId}`;
+    if (activeTasks().some((t) => t.id === taskId && !t.done)) return;
+    pushOptimisticModelDownloadTask(modelId, modelName);
     try {
       await sipApi.downloadAsrModel(modelId);
+      void refreshActiveTasksNow();
       notify("正在下载模型，完成后可选择使用");
     } catch (e) {
+      clearOptimisticTask(taskId);
       notify(`下载启动失败：${String(e)}`, "error");
     }
   }
@@ -350,54 +358,90 @@ export function SettingsAsrSection() {
             {(m) => {
               const active = () => m().installed && asrEngine() === "local" && asrModel() === m().id;
               const task = () => activeTasks().find((t) => t.id === "model:" + m().id && !t.done);
+              const pct = () => Math.max(0, Math.min(100, Math.floor((task()?.progress || 0) * 100)));
               return (
                 <View
                   class={
                     active()
-                      ? "flex-row items-center justify-between rounded-xl border border-sip-dot/25 bg-sip-dot/[0.08] px-4 py-3 gap-3"
-                      : "flex-row items-center justify-between rounded-xl border border-border px-4 py-3 gap-3"
+                      ? "rounded-xl border border-sip-dot/25 bg-sip-dot/[0.08] px-4 py-3 gap-2.5"
+                      : "rounded-xl border border-border px-4 py-3 gap-2.5"
                   }
                 >
-                  <View
-                    onPress={() => {
-                      if (m().installed) void saveAsrMode("local", m().id);
-                    }}
-                    role="button"
-                    style={{ cursor: m().installed ? "pointer" : "default" }}
-                    class="flex-1 gap-0.5"
-                  >
-                    <View class="flex-row items-center gap-2">
-                      <Text class="text-[13px] font-semibold text-foreground">{m().name}</Text>
-                      <Text class="text-[11px] font-mono text-muted-foreground">{m().sizeMb} MB</Text>
-                      <If when={active()}>
-                        <Text class="text-[10px] font-semibold text-sip-accent">当前选中</Text>
-                      </If>
+                  <View class="flex-row items-center justify-between gap-3">
+                    <View
+                      onPress={() => {
+                        if (m().installed) void saveAsrMode("local", m().id);
+                      }}
+                      role="button"
+                      style={{ cursor: m().installed ? "pointer" : "default" }}
+                      class="flex-1 gap-0.5 min-w-0"
+                    >
+                      <View class="flex-row items-center gap-2">
+                        <Text class="text-[13px] font-semibold text-foreground">{m().name}</Text>
+                        <Text class="text-[11px] font-mono text-muted-foreground">{m().sizeMb} MB</Text>
+                        <If when={active()}>
+                          <Text class="text-[10px] font-semibold text-sip-accent">当前选中</Text>
+                        </If>
+                      </View>
+                      <Text class="text-[12px] text-muted-foreground">{m().note}</Text>
                     </View>
-                    <Text class="text-[12px] text-muted-foreground">{m().note}</Text>
+                    <If
+                      when={m().installed}
+                      else={
+                        <SipButton
+                          testID={`asr-model-download-${m().id}`}
+                          label="下载"
+                          loading={() => Boolean(task())}
+                          loadingLabel={() => {
+                            const cur = task();
+                            if (!cur) return "准备下载…";
+                            if (cur.stage === "checking") return "校验中…";
+                            if (cur.stage === "installing") return `安装引擎 ${pct()}%`;
+                            return pct() > 0 ? `下载 ${pct()}%` : "准备下载…";
+                          }}
+                          deferSpinnerMs={0}
+                          slowThresholdMs={0}
+                          safetyTimeoutMs={0}
+                          icon={Download}
+                          size="xs"
+                          variant="secondary"
+                          onPress={() => void triggerModelDownload(m().id, m().name)}
+                        />
+                      }
+                    >
+                      <View class="flex-row items-center gap-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 px-2.5 py-1">
+                        <Ico icon={Check} size={12} class="text-emerald-700 dark:text-emerald-400" />
+                        <Text class="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          已就绪
+                        </Text>
+                      </View>
+                    </If>
                   </View>
-                  <If
-                    when={m().installed}
-                    else={
-                      <SipButton
-                        label="下载"
-                        loading={() => Boolean(task())}
-                        loadingLabel={
-                          task()?.stage === "checking"
-                            ? "校验中"
-                            : `下载 ${Math.floor((task()?.progress || 0) * 100)}%`
-                        }
-                        icon={Download}
-                        size="xs"
-                        variant="secondary"
-                        onPress={() => triggerModelDownload(m().id)}
-                      />
-                    }
-                  >
-                    <View class="flex-row items-center gap-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 px-2.5 py-1">
-                      <Ico icon={Check} size={12} class="text-emerald-700 dark:text-emerald-400" />
-                      <Text class="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                        已就绪
-                      </Text>
+                  <If when={Boolean(task())}>
+                    <View
+                      testID={`asr-model-progress-${m().id}`}
+                      class="gap-1.5 rounded-lg bg-muted/55 px-3 py-2"
+                    >
+                      <View class="flex-row items-center justify-between gap-2">
+                        <Text
+                          class="text-[11.5px] text-foreground/85 flex-1 min-w-0 line-clamp-1"
+                          style={{ fontVariant: ["tabular-nums"] }}
+                        >
+                          {() => task()?.message || "准备下载…"}
+                        </Text>
+                        <Text
+                          class="text-[11px] font-medium text-sip-accent shrink-0"
+                          style={{ fontVariant: ["tabular-nums"] }}
+                        >
+                          {() => `${pct()}%`}
+                        </Text>
+                      </View>
+                      <View class="w-full h-[4px] rounded-full bg-background/80 overflow-hidden">
+                        <View
+                          class="h-full rounded-full bg-sip-dot"
+                          style={{ width: `${Math.max(2, pct())}%` }}
+                        />
+                      </View>
                     </View>
                   </If>
                 </View>

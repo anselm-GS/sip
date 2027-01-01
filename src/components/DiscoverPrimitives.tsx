@@ -1,12 +1,13 @@
 /**
- * [INPUT]: depends on nsh primitives (Image, Text, View), Input from "nsh/base", resolveSiteFaviconUrl from "./FeedGroups", Icons, SipButton, SipTooltip, and tokens (SIP_ACCENT)
- * [OUTPUT]: 筛选框清空后保留输入焦点。组字时不执行搜索。DiscoverSourceCard 支持可选 siteUrl 并通过本地缓存 favicon 零抖动渲染。exports shared Discover UI primitives (DiscoverSectionHeader, DiscoverToolbar, DiscoverFilterInput, DiscoverMonogram, DiscoverSourceCard, DiscoverNoticeBar, cleanTemplateDescription, formatCleanHost, chunkRows)
+ * [INPUT]: depends on nsh primitives (Image, Text, View), Input from "nsh/base", resolveSiteFaviconUrl from "./FeedGroups", resolveSocialMediaUrl from "../utils/socialMeta", Icons, SipButton, SipTooltip, and tokens (SIP_ACCENT)
+ * [OUTPUT]: 筛选框清空后保留输入焦点。组字时不执行搜索。DiscoverSourceCard 支持可选真实头像（加载前/失败自动回退文字徽章）与 siteUrl 本地缓存 favicon 零抖动渲染。exports shared Discover UI primitives (DiscoverSectionHeader, DiscoverToolbar, DiscoverFilterInput, DiscoverMonogram, DiscoverSourceCard, DiscoverNoticeBar, cleanTemplateDescription, formatCleanHost, chunkRows)
  * [POS]: Unified editorial directory design system shared across DiscoverView, WechatCatalogPanel, DiscoverBooksPanel, DiscoverSocialTab, and DiscoverManageTab
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { Image, signal, Text, View, type InputRef } from "nsh";
 import { t } from "../utils/i18n";
 import { Input } from "nsh/base";
+import { resolveSocialMediaUrl } from "../utils/socialMeta";
 import { resolveSiteFaviconUrl } from "./FeedGroups";
 import { Check, Ico, Search, X } from "./Icons";
 import { SipButton } from "./SipButton";
@@ -283,8 +284,15 @@ export function DiscoverSourceCard(props: {
 }) {
   const roundedClass = props.avatarRounded === "full" ? "rounded-full" : "rounded-xl";
   const hasSecondaryLine = () => Boolean(props.meta || props.summary);
+  const loadedAvatar = signal("");
   const loadedFavicon = signal("");
-  const faviconUrl = () => (props.avatar ? null : resolveSiteFaviconUrl(props.siteUrl));
+  const avatarSrc = () => {
+    const raw = (props.avatar ?? "").trim();
+    if (!raw) return "";
+    if (raw.startsWith("http://127.0.0.1:") || raw.startsWith("http://localhost:")) return raw;
+    return resolveSocialMediaUrl(raw, "image");
+  };
+  const faviconUrl = () => (avatarSrc() ? null : resolveSiteFaviconUrl(props.siteUrl));
 
   return (
     <View class="flex-1 min-w-0 flex-row items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-3 hover:bg-accent">
@@ -295,7 +303,7 @@ export function DiscoverSourceCard(props: {
         class="flex-1 min-w-0 flex-row items-center gap-3 overflow-hidden active:opacity-75"
       >
         <If
-          when={Boolean(props.avatar)}
+          when={Boolean(avatarSrc())}
           else={
             <If
               when={Boolean(faviconUrl())}
@@ -344,11 +352,38 @@ export function DiscoverSourceCard(props: {
             </If>
           }
         >
-          <Image
-            src={props.avatar!}
-            class={`${roundedClass} bg-muted object-cover border border-border/60`}
+          <View
+            class={`relative items-center justify-center overflow-hidden ${roundedClass} bg-muted border border-border/60`}
             style={{ width: 36, height: 36, flexShrink: 0 }}
-          />
+          >
+            <If when={loadedAvatar() !== avatarSrc()}>
+              <View class="absolute inset-0 items-center justify-center">
+                <DiscoverMonogram
+                  name={props.title}
+                  icon={props.icon}
+                  size={36}
+                  tone={props.monogramTone ?? "auto"}
+                  rounded={props.avatarRounded ?? "xl"}
+                />
+              </View>
+            </If>
+            <If when={avatarSrc()}>
+              {(src) => (
+                <Image
+                  src={src()}
+                  fadeDuration={0}
+                  onLoad={() => loadedAvatar.set(src())}
+                  onError={() => loadedAvatar.set("")}
+                  class={`${roundedClass} object-cover`}
+                  style={{
+                    width: 36,
+                    height: 36,
+                    opacity: loadedAvatar() === src() ? 1 : 0,
+                  }}
+                />
+              )}
+            </If>
+          </View>
         </If>
 
         <View class="flex-1 min-w-0 flex-col gap-0.5 overflow-hidden">

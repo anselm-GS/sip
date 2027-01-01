@@ -1810,6 +1810,31 @@ export function pushOptimisticDownloadTask(taskId: string, title: string) {
   });
 }
 
+export function pushOptimisticModelDownloadTask(modelId: string, name?: string) {
+  const taskId = `model:${modelId}`;
+  const cleanName = (name || modelId).trim();
+  const now = Date.now();
+  activeTasks.update((list) => {
+    if (list.some((t) => t.id === taskId && !t.done)) return list;
+    return [
+      {
+        id: taskId,
+        kind: "model",
+        stage: "downloading",
+        progress: 0,
+        message: `准备下载 ${cleanName}…`,
+        done: false,
+        updatedAt: now,
+      },
+      ...list.filter((t) => t.id !== taskId),
+    ];
+  });
+}
+
+export function clearOptimisticTask(taskId: string) {
+  activeTasks.update((list) => list.filter((t) => t.id !== taskId));
+}
+
 export async function refreshActiveTasksNow(): Promise<void> {
   if (taskPollRunner) {
     await taskPollRunner();
@@ -2216,7 +2241,7 @@ export function startTaskPolling() {
   const scheduleNext = () => {
     if (taskPollTimer) clearTimeout(taskPollTimer);
     const hasFastDownload = activeTasks().some(
-      (t) => !t.done && t.kind === "media-download"
+      (t) => !t.done && (t.kind === "media-download" || t.kind === "model")
     );
     const openEp = selectedEpisodeId();
     const hasLiveTranscribe = Boolean(
@@ -3417,10 +3442,13 @@ export async function openReadingGuide() {
 
 export async function downloadGuideModel() {
   onboardingOpen.set(false);
+  pushOptimisticModelDownloadTask("qwen3-asr", "Qwen3-ASR");
   try {
     await sipApi.downloadAsrModel("qwen3-asr");
+    void refreshActiveTasksNow();
     notify("正在下载离线转写模型，可在左下角查看进度");
   } catch (e) {
+    clearOptimisticTask("model:qwen3-asr");
     notify(`下载失败：${String(e)}`, "error");
   }
 }

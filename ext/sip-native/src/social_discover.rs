@@ -272,7 +272,7 @@ pub fn list_starter_packs(state: &SipState) -> Value {
     };
 
     // 4 × 100% 免登录全模态主题包 + 2 × 带登录态检测的社交专享包（2×3 整齐网格）
-    let packs: Vec<StarterPack> = vec![
+    let mut packs: Vec<StarterPack> = vec![
         StarterPack {
             id: "ai-frontier".to_string(),
             title: "AI 一线前沿".to_string(),
@@ -442,6 +442,10 @@ pub fn list_starter_packs(state: &SipState) -> Value {
             .collect(),
         },
     ];
+
+    for pack in &mut packs {
+        crate::social::enrich_social_person_avatars(state, &mut pack.items);
+    }
 
     json!({ "packs": packs })
 }

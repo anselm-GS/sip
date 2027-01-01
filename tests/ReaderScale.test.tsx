@@ -472,7 +472,9 @@ test("文章专注阅读自动隐藏并恢复伴读栏、支持 alt+f 切换，�
 test("文章 PDF · 通过更多菜单导出当前中英文字体",async()=>{
   using app = await openReader({ "audit.pdf":"on", "audit.size":"2" });
   await app.waitFor("id:article-more");
+  expect(app.shows("id:article-toggle-images")).toBe(false);
   await app.press("id:article-more");
+  await app.waitFor("id:article-more-toggle-images");
   await app.waitFor("text:导出为 A4 PDF");
   await app.press("text:导出为 A4 PDF");
   await app.waitUntil(()=>Boolean(app.storage()["audit.pdf.fonts"]));

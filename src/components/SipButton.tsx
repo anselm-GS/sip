@@ -1,6 +1,6 @@
 /**
  * [INPUT]: SIP_ACCENT 提供品牌橙。depends on nsh primitives (Text, View), Icons (Check, Ico), SipArt (SipSpinner), and SipTooltip
- * [OUTPUT]: 等待按阶段唤醒。仅显示秒数时逐秒刷新。exports SipButton enforcing universal 5-state interaction feedback (hover, active press, pointer cursor, 60fps SipSpinner loading lock, danger variant, inline done state, and optional custom SipTooltip) with zero layout jitter
+ * [OUTPUT]: 等待按阶段唤醒。仅显示秒数时逐秒刷新。`loadingLabel` 支持响应式函数以实时展示下载进度并在加载态固定等宽数字防抖动。exports SipButton enforcing universal 5-state interaction feedback (hover, active press, pointer cursor, 60fps SipSpinner loading lock, danger variant, inline done state, and optional custom SipTooltip) with zero layout jitter
  * [POS]: 设置、发现、阅读与媒体共用按钮。仅在进入加载期后计时和复位。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -48,7 +48,7 @@ export interface SipButtonProps {
   size?: SipButtonSize;
   icon?: string;
   loading?: () => boolean;
-  loadingLabel?: string;
+  loadingLabel?: string | (() => string);
   done?: () => boolean;
   doneLabel?: string;
   disabled?: () => boolean;
@@ -206,7 +206,9 @@ export function SipButton(props: SipButtonProps) {
     if (isLoading()) {
       const idleLabel = typeof props.label === "function" ? props.label() : props.label;
       if (!showSpinner()) return idleLabel;
-      const base = props.loadingLabel || idleLabel;
+      const rawLoading =
+        typeof props.loadingLabel === "function" ? props.loadingLabel() : props.loadingLabel;
+      const base = rawLoading || idleLabel;
       if (loadingPhase() === "slow") {
         const sec = Math.max(1, Math.floor(loadingElapsedMs() / 1000));
         return `${base} ${sec}s`;
@@ -285,7 +287,7 @@ export function SipButton(props: SipButtonProps) {
       <If when={hasLabel()}>
         <Text
           class={`${sz.text} ${styleSet().text}`}
-          style={loadingPhase() === "slow" ? { fontVariant: ["tabular-nums"] } : undefined}
+          style={isLoading() ? { fontVariant: ["tabular-nums"] } : undefined}
         >
           {resolvedLabel()}
         </Text>

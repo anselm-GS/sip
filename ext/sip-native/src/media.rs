@@ -3104,7 +3104,7 @@ pub fn start_model_download(state: Arc<SipState>, model_id: String) -> Result<Va
         &task_id,
         "model",
         "downloading",
-        0.01,
+        0.0,
         format!("准备下载本机识别模型 {model_id}…"),
         false,
         None,

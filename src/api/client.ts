@@ -635,8 +635,22 @@ export const sipApi = {
     rpc<{ ok: boolean }>("/rss/article/chat-clear", { id }),
 
   // ── Discovery Catalog ─────────────────────────────────────────────────────
-  queryDiscovery: (collection: string, query: string, limit = 60, offset = 0) =>
-    rpc<{ items: DiscoveryItem[]; total: number }>("/discovery/query", { collection, query, limit, offset }),
+  queryDiscovery: (
+    collection: string,
+    query: string,
+    limit = 60,
+    offset = 0,
+    options?: { shuffle?: boolean; seed?: number; excludeUrls?: string[] },
+  ) =>
+    rpc<{ items: DiscoveryItem[]; total: number }>("/discovery/query", {
+      collection,
+      query,
+      limit,
+      offset,
+      ...(options?.shuffle ? { shuffle: true } : {}),
+      ...(typeof options?.seed === "number" ? { seed: options.seed } : {}),
+      ...(options?.excludeUrls?.length ? { excludeUrls: options.excludeUrls } : {}),
+    }),
 
   // ── SubCast Video & Podcast Media Engine ──────────────────────────────────
   searchMedia: (query: string, country?: string, kind?: "all" | "podcast" | "youtube") =>

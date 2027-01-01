@@ -1418,7 +1418,53 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
             let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(60) as usize;
             let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let (items, total) = discovery::query_discovery_page(collection, query, offset, limit);
+            let shuffle = payload.get("shuffle").and_then(Value::as_bool).unwrap_or(false);
+            let seed = payload.get("seed").and_then(Value::as_u64).unwrap_or(0);
+            let exclude_urls: Vec<String> = payload
+                .get("excludeUrls")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (mut items, total) = if shuffle && query.trim().is_empty() {
+                discovery::query_discovery_random(collection, limit, seed, &exclude_urls)
+            } else {
+                discovery::query_discovery_page(collection, query, offset, limit)
+            };
+            if items.iter().any(|it| it.collection == "wechat" && it.cover.is_none()) {
+                let mut by_url = std::collections::HashMap::<String, String>::new();
+                let mut by_title = std::collections::HashMap::<String, String>::new();
+                if let Ok(feeds) = state.rss_db.lock().list_personal_feeds() {
+                    for f in feeds {
+                        if let Some(av) = f.avatar_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            let proxied = if av.starts_with("http://127.0.0.1:") {
+                                av.to_string()
+                            } else {
+                                state.book_server.proxy_image_url(av)
+                            };
+                            by_url.insert(f.url.trim().trim_end_matches('/').to_ascii_lowercase(), proxied.clone());
+                            if f.platform == "wechat" || f.url.contains("wechat") {
+                                by_title.insert(f.title.trim().to_lowercase(), proxied);
+                            }
+                        }
+                    }
+                }
+                for it in &mut items {
+                    if it.collection == "wechat" && it.cover.is_none() {
+                        let ukey = it.url.trim().trim_end_matches('/').to_ascii_lowercase();
+                        let tkey = it.name.trim().to_lowercase();
+                        it.cover = by_url
+                            .get(&ukey)
+                            .cloned()
+                            .or_else(|| by_title.get(&tkey).cloned())
+                            .or_else(|| state.book_server.discover_wechat_avatar_url(&it.url));
+                    }
+                }
+            }
             json!({ "items": items, "total": total })
         }
 

@@ -881,6 +881,32 @@ async fn fetch_uploader_page(
     Ok((episodes, total_count, author_hint))
 }
 
+pub(crate) async fn fetch_uploader_face_url(mid: &str) -> Option<String> {
+    let uid = mid.trim();
+    if uid.is_empty() || uid.len() > 20 || !uid.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let card_url = format!("https://api.bilibili.com/x/web-interface/card?mid={uid}");
+    let card_res = bili_get_json(&card_url).await.ok()?;
+    let raw = card_res
+        .get("data")
+        .and_then(|d| d.get("card"))
+        .and_then(|c| c["face"].as_str())?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("http://") {
+        Some(format!("https://{rest}"))
+    } else if raw.starts_with("//") {
+        Some(format!("https:{raw}"))
+    } else if raw.starts_with("https://") {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
 async fn fetch_uploader_show_with_meta(state: &SipState, mid: &str) -> Result<(Show, Vec<Episode>, usize)> {
     let uid = mid.trim();
     let feed_url = uploader_feed_url(uid);

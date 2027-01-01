@@ -1,6 +1,6 @@
 /**
  * [INPUT]: bilibili::playback 续签已登记的播放流。book_source 读取在线书。transport 限制自定义书源的网络请求。book_fonts 核实受管路径。font_catalog 提供已校验的预览字节。depends on tokio::net::TcpListener, tokio::io, book_db::BookDb, system_fonts::resolve_system_font_path, hackerbooks::cover, assets/book-engine/, assets/fonts/ 和 Joka 离线脚本
- * [OUTPUT]: B 站播放流拒绝访问时用原请求头重试一次。 按令牌返回在线书清单和章节。自定义代理仅访问启用书源的原站。小红书两类图床共用来源标头。/fonts/catalog/ 只读本次预览，校验会话令牌。提供 /fonts/system/ 本机白名单字体直出、/vault-asset（含视频 MIME、HEAD 与 HTTP Range 206）、/img-proxy 防盗链图片代理（微博/X/公众号）、/site-favicon 网站图标磁盘缓存代理与 /yt-embed（双栈 127.0.0.1+[::1] 绑定、strict-origin-when-cross-origin Referrer-Policy、无边框 yt-shield 交互层与 YT.Player 双向控制桥）。exports BookAssetServer serving embedded offline book engine, fonts, covers, and HTTP Range-streamed book files on localhost/127.0.0.1
+ * [OUTPUT]: B 站播放流拒绝访问时用原请求头重试一次。 按令牌返回在线书清单和章节。自定义代理仅访问启用书源的原站。小红书两类图床共用来源标头。/fonts/catalog/ 只读本次预览，校验会话令牌。提供 /fonts/system/ 本机白名单字体直出、/vault-asset（含视频 MIME、HEAD 与 HTTP Range 206）、/img-proxy 防盗链图片代理（微博/X/公众号）、/site-favicon 网站图标磁盘缓存代理、/discover-avatar 微信公众号与社交平台真实头像磁盘缓存代理（含 8 路并发限流与 30 天/6 小时 TTL）与 /yt-embed（双栈 127.0.0.1+[::1] 绑定、strict-origin-when-cross-origin Referrer-Policy、无边框 yt-shield 交互层与 YT.Player 双向控制桥）。exports BookAssetServer serving embedded offline book engine, fonts, covers, and HTTP Range-streamed book files on localhost/127.0.0.1
  * [POS]: Zero-CORS local loopback HTTP server powering WKWebView book canvas and native Bookshelf cover images
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -194,6 +194,36 @@ impl BookAssetServer {
             "http://127.0.0.1:{}/site-favicon?host={}&token={}",
             self.port,
             urlencoding::encode(&h),
+            self.token
+        ))
+    }
+
+    pub fn discover_wechat_avatar_url(&self, feed_url: &str) -> Option<String> {
+        let key = extract_bestblogs_wechat_hash(feed_url)?;
+        Some(format!(
+            "http://127.0.0.1:{}/discover-avatar?platform=wechat&key={}&token={}",
+            self.port,
+            urlencoding::encode(&key),
+            self.token
+        ))
+    }
+
+    pub fn discover_social_avatar_url(
+        &self,
+        platform: &str,
+        handle: &str,
+        input_url: &str,
+    ) -> Option<String> {
+        let pf = platform.trim().to_ascii_lowercase();
+        if pf == "hn" {
+            return self.site_favicon_url("news.ycombinator.com");
+        }
+        let key = extract_social_avatar_key(&pf, handle, input_url)?;
+        Some(format!(
+            "http://127.0.0.1:{}/discover-avatar?platform={}&key={}&token={}",
+            self.port,
+            urlencoding::encode(&pf),
+            urlencoding::encode(&key),
             self.token
         ))
     }
@@ -949,6 +979,607 @@ async fn fetch_favicon_candidate(url: &str, timeout_secs: u64) -> Option<(Vec<u8
     let bytes = resp.bytes().await.ok()?;
     let mime = detect_favicon_mime(&bytes, &ct)?;
     Some((bytes.to_vec(), mime))
+}
+
+// ── Discover Avatar Disk Cache & Platform Resolvers ──────────────────────────
+
+const AVATAR_POS_TTL_SECS: u64 = 30 * 24 * 3600;
+const AVATAR_NEG_TTL_SECS: u64 = 6 * 3600;
+const AVATAR_MIN_BYTES: usize = 64;
+const AVATAR_MAX_BYTES: usize = 2 * 1024 * 1024;
+const MOBILE_SAFARI_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+
+static DISCOVER_AVATAR_SEMAPHORE: once_cell::sync::Lazy<tokio::sync::Semaphore> =
+    once_cell::sync::Lazy::new(|| tokio::sync::Semaphore::new(8));
+
+pub(crate) fn extract_bestblogs_wechat_hash(feed_url: &str) -> Option<String> {
+    let trimmed = feed_url.trim();
+    let rest = trimmed
+        .strip_prefix("https://wechat2rss.bestblogs.dev/feed/")
+        .or_else(|| trimmed.strip_prefix("http://wechat2rss.bestblogs.dev/feed/"))?;
+    let hash = rest.strip_suffix(".xml")?;
+    if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hash.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn parsed_path_segments(input_url: &str) -> Option<(String, Vec<String>)> {
+    let parsed = reqwest::Url::parse(input_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let segs: Vec<String> = parsed
+        .path_segments()
+        .map(|it| it.filter(|s| !s.is_empty()).map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+    Some((host, segs))
+}
+
+pub(crate) fn is_valid_discover_avatar_key(platform: &str, key: &str) -> bool {
+    let k = key.trim();
+    if k.is_empty() || k.contains("..") || k.contains('/') || k.contains('\\') {
+        return false;
+    }
+    match platform {
+        "wechat" => k.len() == 40 && k.bytes().all(|b| b.is_ascii_hexdigit()),
+        "x" => (1..=32).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "github" => (1..=39).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "bluesky" => (1..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "bilibili" | "weibo" => (1..=20).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_digit()),
+        "zhihu" => (1..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "reddit" => (1..=40).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "pinterest" => (1..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+        "jike" => (1..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+        _ => false,
+    }
+}
+
+pub(crate) fn extract_social_avatar_key(platform: &str, handle: &str, input_url: &str) -> Option<String> {
+    let h = handle.trim();
+    let candidate = match platform {
+        "x" => {
+            let from_handle = h.trim_start_matches('@').trim();
+            if is_valid_discover_avatar_key("x", from_handle) {
+                Some(from_handle.to_ascii_lowercase())
+            } else {
+                parsed_path_segments(input_url).and_then(|(host, segs)| {
+                    if host_matches(&host, "x.com") || host_matches(&host, "twitter.com") {
+                        segs.into_iter().next().map(|s| s.trim_start_matches('@').to_ascii_lowercase())
+                    } else {
+                        None
+                    }
+                })
+            }
+        }
+        "github" => {
+            if h.to_ascii_lowercase().starts_with("trending") {
+                Some("github".to_string())
+            } else if let Some((owner, _)) = h.split_once('/') {
+                let owner = owner.trim().trim_start_matches('@');
+                if is_valid_discover_avatar_key("github", owner) {
+                    Some(owner.to_string())
+                } else {
+                    None
+                }
+            } else {
+                parsed_path_segments(input_url).and_then(|(host, segs)| {
+                    if host_matches(&host, "github.com") {
+                        let first = segs.first()?.as_str();
+                        if first.eq_ignore_ascii_case("trending") {
+                            Some("github".to_string())
+                        } else {
+                            Some(first.to_string())
+                        }
+                    } else {
+                        None
+                    }
+                })
+            }
+        }
+        "bluesky" => {
+            let from_handle = h.trim_start_matches('@').trim();
+            if is_valid_discover_avatar_key("bluesky", from_handle) {
+                Some(from_handle.to_ascii_lowercase())
+            } else {
+                parsed_path_segments(input_url).and_then(|(host, segs)| {
+                    if host_matches(&host, "bsky.app") && segs.len() >= 2 && segs[0] == "profile" {
+                        Some(segs[1].trim_start_matches('@').to_ascii_lowercase())
+                    } else {
+                        None
+                    }
+                })
+            }
+        }
+        "bilibili" => {
+            let from_handle = h.strip_prefix("bili:").unwrap_or(h).trim();
+            if is_valid_discover_avatar_key("bilibili", from_handle) {
+                Some(from_handle.to_string())
+            } else {
+                parsed_path_segments(input_url).and_then(|(host, segs)| {
+                    if host_matches(&host, "space.bilibili.com") {
+                        segs.into_iter().next()
+                    } else {
+                        None
+                    }
+                })
+            }
+        }
+        "weibo" => {
+            let from_handle = h.strip_prefix("uid:").unwrap_or(h).trim();
+            if is_valid_discover_avatar_key("weibo", from_handle) {
+                Some(from_handle.to_string())
+            } else {
+                parsed_path_segments(input_url).and_then(|(host, segs)| {
+                    if host_matches(&host, "weibo.com") || host_matches(&host, "weibo.cn") || host_matches(&host, "m.weibo.cn") {
+                        if segs.len() >= 2 && segs[0] == "u" {
+                            Some(segs[1].clone())
+                        } else {
+                            segs.into_iter().next()
+                        }
+                    } else {
+                        None
+                    }
+                })
+            }
+        }
+        "zhihu" => parsed_path_segments(input_url).and_then(|(host, segs)| {
+            if host_matches(&host, "zhihu.com") && segs.len() >= 2 && (segs[0] == "people" || segs[0] == "org") {
+                Some(segs[1].clone())
+            } else {
+                None
+            }
+        }),
+        "reddit" => {
+            let cleaned = h.strip_prefix("r/").or_else(|| h.strip_prefix("R/")).unwrap_or(h).trim();
+            if is_valid_discover_avatar_key("reddit", cleaned) {
+                Some(cleaned.to_ascii_lowercase())
+            } else {
+                parsed_path_segments(input_url).and_then(|(host, segs)| {
+                    if host_matches(&host, "reddit.com") && segs.len() >= 2 && segs[0].eq_ignore_ascii_case("r") {
+                        Some(segs[1].to_ascii_lowercase())
+                    } else {
+                        None
+                    }
+                })
+            }
+        }
+        "pinterest" => {
+            let stripped = h.trim_start_matches('@');
+            let first = stripped.split('/').next().unwrap_or("").trim();
+            if is_valid_discover_avatar_key("pinterest", first) {
+                Some(first.to_ascii_lowercase())
+            } else {
+                parsed_path_segments(input_url).and_then(|(host, segs)| {
+                    if host_matches(&host, "pinterest.com") {
+                        segs.into_iter().next().map(|s| s.to_ascii_lowercase())
+                    } else {
+                        None
+                    }
+                })
+            }
+        }
+        "jike" => parsed_path_segments(input_url).and_then(|(host, segs)| {
+            if (host_matches(&host, "okjike.com") || host_matches(&host, "m.okjike.com"))
+                && segs.len() >= 2
+                && (segs[0] == "u" || segs[0] == "users")
+            {
+                Some(segs[1].clone())
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    }?;
+    is_valid_discover_avatar_key(platform, &candidate).then_some(candidate)
+}
+
+fn avatar_cache_dir() -> PathBuf {
+    let cache_dir = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Caches/sip-avatars"))
+        .unwrap_or_else(|| std::env::temp_dir().join("sip-avatars"));
+    let _ = std::fs::create_dir_all(&cache_dir);
+    cache_dir
+}
+
+fn avatar_cache_key(platform: &str, key: &str) -> String {
+    let raw = format!("{platform}:{key}");
+    let digest = crate::book_db::sha256_bytes(raw.as_bytes());
+    digest[..24.min(digest.len())].to_string()
+}
+
+fn read_avatar_cache(cache_dir: &Path, platform: &str, key: &str) -> FaviconCacheEntry {
+    let short = avatar_cache_key(platform, key);
+    let img_path = cache_dir.join(format!("{short}.img"));
+    let mime_path = cache_dir.join(format!("{short}.mime"));
+    if is_file_fresh(&img_path, AVATAR_POS_TTL_SECS) {
+        if let Ok(bytes) = std::fs::read(&img_path) {
+            if !bytes.is_empty() {
+                let ct = std::fs::read_to_string(&mime_path)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| s.starts_with("image/"))
+                    .unwrap_or_else(|| "image/jpeg".to_string());
+                return FaviconCacheEntry::Hit(bytes, ct);
+            }
+        }
+    }
+    let miss_path = cache_dir.join(format!("{short}.miss"));
+    if is_file_fresh(&miss_path, AVATAR_NEG_TTL_SECS) {
+        return FaviconCacheEntry::Miss;
+    }
+    FaviconCacheEntry::Expired
+}
+
+fn write_avatar_cache_hit(cache_dir: &Path, platform: &str, key: &str, bytes: &[u8], mime: &str) {
+    let short = avatar_cache_key(platform, key);
+    let tmp = cache_dir.join(format!("{short}.tmp"));
+    let img_path = cache_dir.join(format!("{short}.img"));
+    let mime_path = cache_dir.join(format!("{short}.mime"));
+    let miss_path = cache_dir.join(format!("{short}.miss"));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &img_path);
+        let _ = std::fs::write(&mime_path, mime.as_bytes());
+        let _ = std::fs::remove_file(&miss_path);
+    }
+}
+
+fn write_avatar_cache_miss(cache_dir: &Path, platform: &str, key: &str) {
+    let short = avatar_cache_key(platform, key);
+    let miss_path = cache_dir.join(format!("{short}.miss"));
+    let _ = std::fs::write(&miss_path, b"");
+}
+
+fn detect_avatar_mime(bytes: &[u8], content_type: &str) -> Option<String> {
+    if bytes.len() < AVATAR_MIN_BYTES || bytes.len() > AVATAR_MAX_BYTES {
+        return None;
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return Some("image/x-icon".to_string());
+    }
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        return Some("image/png".to_string());
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg".to_string());
+    }
+    if bytes.starts_with(b"GIF8") {
+        return Some("image/gif".to_string());
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return Some("image/webp".to_string());
+    }
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ct == "image/svg+xml" || !ct.starts_with("image/") {
+        return None;
+    }
+    let first_non_ws = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+    if matches!(first_non_ws, Some(b'<') | Some(b'{') | Some(b'[')) {
+        return None;
+    }
+    Some(ct)
+}
+
+fn unescape_basic_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn normalize_https_url(raw: &str) -> Option<String> {
+    let clean = unescape_basic_html_entities(raw.trim());
+    if clean.is_empty() {
+        return None;
+    }
+    let normalized = if let Some(rest) = clean.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else if clean.starts_with("//") {
+        format!("https:{clean}")
+    } else if clean.starts_with("https://") {
+        clean
+    } else {
+        return None;
+    };
+    let parsed = reqwest::Url::parse(&normalized).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.is_empty() || host == "localhost" || host == "127.0.0.1" {
+        return None;
+    }
+    Some(normalized)
+}
+
+pub(crate) fn extract_rss_channel_image_url(xml_prefix: &str) -> Option<String> {
+    let img_start = xml_prefix.find("<image")?;
+    let after_img = &xml_prefix[img_start..];
+    let tag_end = after_img.find('>')?;
+    let inner_start = tag_end + 1;
+    let img_end = after_img[inner_start..].find("</image>")?;
+    let block = &after_img[inner_start..inner_start + img_end];
+    let url_start = block.find("<url>")? + 5;
+    let url_end = block[url_start..].find("</url>")?;
+    let mut raw = block[url_start..url_start + url_end].trim();
+    if let Some(cdata) = raw.strip_prefix("<![CDATA[").and_then(|s| s.strip_suffix("]]>")) {
+        raw = cdata.trim();
+    }
+    let url = normalize_https_url(raw)?;
+    let parsed = reqwest::Url::parse(&url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if ["qlogo.cn", "qpic.cn", "bestblogs.dev"]
+        .iter()
+        .any(|d| host_matches(&host, d))
+    {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn extract_og_image_url(html: &str, allowed_domains: &[&str]) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<meta") {
+        let start = pos + rel;
+        let Some(end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel + 1;
+        let tag_lower = &lower[start..end];
+        let tag_orig = &html[start..end];
+        pos = end;
+        if !(tag_lower.contains("property=\"og:image\"")
+            || tag_lower.contains("property='og:image'")
+            || tag_lower.contains("name=\"og:image\"")
+            || tag_lower.contains("name='og:image'"))
+        {
+            continue;
+        }
+        let Some(content_idx) = tag_lower.find("content=") else {
+            continue;
+        };
+        let after = &tag_orig[content_idx + 8..];
+        let quote = after.chars().next()?;
+        let val = if quote == '"' || quote == '\'' {
+            let rest = &after[1..];
+            let close = rest.find(quote)?;
+            &rest[..close]
+        } else {
+            after.split_whitespace().next()?
+        };
+        let Some(url) = normalize_https_url(val) else {
+            continue;
+        };
+        let parsed = reqwest::Url::parse(&url).ok()?;
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        if allowed_domains.iter().any(|d| host_matches(&host, d)) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+async fn fetch_avatar_bytes(
+    url: &str,
+    referer: Option<&str>,
+    timeout_secs: u64,
+) -> Option<(Vec<u8>, String)> {
+    let http = crate::http_client::client();
+    let mut req = http
+        .get(url)
+        .header("User-Agent", MAC_SAFARI_UA)
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+    if let Some(ref_url) = referer {
+        req = req.header("Referer", ref_url);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = resp.bytes().await.ok()?;
+    let mime = detect_avatar_mime(&bytes, &ct)?;
+    Some((bytes.to_vec(), mime))
+}
+
+async fn fetch_prefix_text(url: &str, max_bytes: usize, stop_marker: Option<&str>, timeout_secs: u64) -> Option<String> {
+    let http = crate::http_client::client();
+    let mut resp = http
+        .get(url)
+        .header("User-Agent", MAC_SAFARI_UA)
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(16 * 1024));
+    while buf.len() < max_bytes {
+        let Some(chunk) = resp.chunk().await.ok()? else {
+            break;
+        };
+        let remaining = max_bytes - buf.len();
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if let Some(marker) = stop_marker {
+            if String::from_utf8_lossy(&buf).contains(marker) {
+                break;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn resolve_discover_avatar(platform: &str, key: &str) -> Option<(Vec<u8>, String)> {
+    let http = crate::http_client::client();
+    match platform {
+        "wechat" => {
+            let rss_url = format!("https://wechat2rss.bestblogs.dev/feed/{key}.xml");
+            let prefix = fetch_prefix_text(&rss_url, 16 * 1024, Some("</image>"), 8).await?;
+            let img_url = extract_rss_channel_image_url(&prefix)?;
+            fetch_avatar_bytes(&img_url, Some("https://mp.weixin.qq.com/"), 6).await
+        }
+        "x" => {
+            let fx_url = format!("https://api.fxtwitter.com/{}", urlencoding::encode(key));
+            if let Ok(resp) = http
+                .get(&fx_url)
+                .header("User-Agent", MAC_SAFARI_UA)
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                        if let Some(raw) = json
+                            .pointer("/user/avatar_url")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(normalize_https_url)
+                        {
+                            let larger = raw.replace("_normal.", "_200x200.");
+                            if larger != raw {
+                                if let Some(hit) = fetch_avatar_bytes(&larger, Some("https://x.com/"), 5).await {
+                                    return Some(hit);
+                                }
+                            }
+                            if let Some(hit) = fetch_avatar_bytes(&raw, Some("https://x.com/"), 5).await {
+                                return Some(hit);
+                            }
+                        }
+                    }
+                }
+            }
+            let fallback = format!("https://unavatar.io/x/{}?fallback=false", urlencoding::encode(key));
+            fetch_avatar_bytes(&fallback, None, 6).await
+        }
+        "github" => {
+            let img_url = format!("https://avatars.githubusercontent.com/{}?s=96", urlencoding::encode(key));
+            fetch_avatar_bytes(&img_url, None, 6).await
+        }
+        "bluesky" => {
+            let api_url = format!(
+                "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor={}",
+                urlencoding::encode(key)
+            );
+            let resp = http
+                .get(&api_url)
+                .header("User-Agent", MAC_SAFARI_UA)
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let json = resp.json::<serde_json::Value>().await.ok()?;
+            let avatar_url = json.get("avatar").and_then(serde_json::Value::as_str).and_then(normalize_https_url)?;
+            fetch_avatar_bytes(&avatar_url, Some("https://bsky.app/"), 6).await
+        }
+        "bilibili" => {
+            let face_url = crate::bilibili::fetch_uploader_face_url(key).await?;
+            fetch_avatar_bytes(&face_url, Some("https://www.bilibili.com/"), 6).await
+        }
+        "weibo" => {
+            let api_url = format!(
+                "https://m.weibo.cn/api/container/getIndex?type=uid&value={}",
+                urlencoding::encode(key)
+            );
+            let resp = http
+                .get(&api_url)
+                .header("User-Agent", MOBILE_SAFARI_UA)
+                .header("Referer", "https://m.weibo.cn/")
+                .header("MWeibo-Pwa", "1")
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let json = resp.json::<serde_json::Value>().await.ok()?;
+            let user_info = json.pointer("/data/userInfo")?;
+            let raw = user_info
+                .get("avatar_hd")
+                .or_else(|| user_info.get("profile_image_url"))
+                .and_then(serde_json::Value::as_str)?;
+            let avatar_url = normalize_https_url(raw)?;
+            fetch_avatar_bytes(&avatar_url, Some("https://weibo.com/"), 6).await
+        }
+        "zhihu" => {
+            let api_url = format!(
+                "https://www.zhihu.com/api/v4/members/{}?include=avatar_url",
+                urlencoding::encode(key)
+            );
+            let resp = http
+                .get(&api_url)
+                .header("User-Agent", MAC_SAFARI_UA)
+                .header("Referer", "https://www.zhihu.com/")
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let json = resp.json::<serde_json::Value>().await.ok()?;
+            let avatar_url = json.get("avatar_url").and_then(serde_json::Value::as_str).and_then(normalize_https_url)?;
+            fetch_avatar_bytes(&avatar_url, Some("https://www.zhihu.com/"), 6).await
+        }
+        "reddit" => {
+            let api_url = format!(
+                "https://www.reddit.com/r/{}/about.json",
+                urlencoding::encode(key)
+            );
+            let resp = http
+                .get(&api_url)
+                .header("User-Agent", "SipReader/1.0")
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let json = resp.json::<serde_json::Value>().await.ok()?;
+            let data = json.get("data")?;
+            let raw = data
+                .get("community_icon")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    data.get("icon_img")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })?;
+            let avatar_url = normalize_https_url(raw)?;
+            fetch_avatar_bytes(&avatar_url, None, 6).await
+        }
+        "pinterest" => {
+            let page_url = format!("https://www.pinterest.com/{}/", urlencoding::encode(key));
+            let prefix = fetch_prefix_text(&page_url, 64 * 1024, Some("</head>"), 6).await?;
+            let img_url = extract_og_image_url(&prefix, &["pinimg.com"])?;
+            fetch_avatar_bytes(&img_url, Some("https://www.pinterest.com/"), 6).await
+        }
+        "jike" => {
+            let page_url = format!("https://web.okjike.com/u/{}", urlencoding::encode(key));
+            let prefix = fetch_prefix_text(&page_url, 64 * 1024, Some("</head>"), 6).await?;
+            let img_url = extract_og_image_url(&prefix, &["ruguoapp.com", "okjike.com", "jellow.site"])?;
+            fetch_avatar_bytes(&img_url, Some("https://web.okjike.com/"), 6).await
+        }
+        _ => None,
+    }
 }
 
 async fn write_bytes_response(
@@ -1911,6 +2542,80 @@ async fn handle_conn(
         .await;
     }
 
+    if path_only == "/discover-avatar" {
+        let tok = parse_query_param(query, "token").unwrap_or_default();
+        if tok != expected_token {
+            return write_bytes_response(&mut stream, "403 Forbidden", "text/plain", b"Forbidden", "", allowed_origin).await;
+        }
+        let platform = parse_query_param(query, "platform")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let key = parse_query_param(query, "key")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !is_valid_discover_avatar_key(&platform, &key) {
+            return write_bytes_response(&mut stream, "400 Bad Request", "text/plain", b"Invalid avatar key", "", allowed_origin).await;
+        }
+        let cache_dir = avatar_cache_dir();
+        match read_avatar_cache(&cache_dir, &platform, &key) {
+            FaviconCacheEntry::Hit(bytes, ct) => {
+                return write_bytes_response(
+                    &mut stream,
+                    "200 OK",
+                    &ct,
+                    &bytes,
+                    "Cache-Control: public, max-age=2592000\r\n",
+                    allowed_origin,
+                )
+                .await;
+            }
+            FaviconCacheEntry::Miss => {
+                return write_bytes_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain",
+                    b"Avatar not found",
+                    "Cache-Control: public, max-age=21600\r\n",
+                    allowed_origin,
+                )
+                .await;
+            }
+            FaviconCacheEntry::Expired => {}
+        }
+        let fetched = {
+            let _permit = DISCOVER_AVATAR_SEMAPHORE.acquire().await.ok();
+            match read_avatar_cache(&cache_dir, &platform, &key) {
+                FaviconCacheEntry::Hit(bytes, ct) => Some((bytes, ct)),
+                FaviconCacheEntry::Miss => None,
+                FaviconCacheEntry::Expired => resolve_discover_avatar(&platform, &key).await,
+            }
+        };
+        if let Some((bytes, mime)) = fetched {
+            write_avatar_cache_hit(&cache_dir, &platform, &key, &bytes, &mime);
+            return write_bytes_response(
+                &mut stream,
+                "200 OK",
+                &mime,
+                &bytes,
+                "Cache-Control: public, max-age=2592000\r\n",
+                allowed_origin,
+            )
+            .await;
+        }
+        write_avatar_cache_miss(&cache_dir, &platform, &key);
+        return write_bytes_response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain",
+            b"Avatar not found",
+            "Cache-Control: public, max-age=21600\r\n",
+            allowed_origin,
+        )
+        .await;
+    }
+
     if path_only == "/luminary-avatar/duan-yongping.jpg" {
         return write_bytes_response(
             &mut stream,
@@ -2658,5 +3363,90 @@ mod tests {
         let short = favicon_cache_key(host);
         assert!(!dir.path().join(format!("{short}.miss")).exists());
         assert!(!dir.path().join(format!("{short}.tmp")).exists());
+    }
+
+    #[test]
+    fn discover_avatar_url_builders_validate_keys_and_block_ssrf() {
+        let srv = BookAssetServer {
+            port: 12345,
+            token: "tok123".to_string(),
+            vault_roots: Arc::new(Mutex::new(Vec::new())),
+        };
+        let hash = "e531a18b21c34cf787b83ab444eef659d7a980de";
+        assert_eq!(
+            srv.discover_wechat_avatar_url(&format!("https://wechat2rss.bestblogs.dev/feed/{hash}.xml")),
+            Some(format!("http://127.0.0.1:12345/discover-avatar?platform=wechat&key={hash}&token=tok123"))
+        );
+        assert_eq!(srv.discover_wechat_avatar_url("https://evil.example/feed/123.xml"), None);
+        assert_eq!(srv.discover_wechat_avatar_url("https://wechat2rss.bestblogs.dev/feed/../../etc/passwd.xml"), None);
+
+        assert_eq!(
+            srv.discover_social_avatar_url("x", "@Karpathy", "https://x.com/karpathy"),
+            Some("http://127.0.0.1:12345/discover-avatar?platform=x&key=karpathy&token=tok123".to_string())
+        );
+        assert_eq!(
+            srv.discover_social_avatar_url("github", "ggml-org/llama.cpp", "https://github.com/ggml-org/llama.cpp"),
+            Some("http://127.0.0.1:12345/discover-avatar?platform=github&key=ggml-org&token=tok123".to_string())
+        );
+        assert_eq!(
+            srv.discover_social_avatar_url("github", "trending/daily", "https://github.com/trending"),
+            Some("http://127.0.0.1:12345/discover-avatar?platform=github&key=github&token=tok123".to_string())
+        );
+        assert_eq!(
+            srv.discover_social_avatar_url("bluesky", "@simonwillison.net", "https://bsky.app/profile/simonwillison.net"),
+            Some("http://127.0.0.1:12345/discover-avatar?platform=bluesky&key=simonwillison.net&token=tok123".to_string())
+        );
+        assert_eq!(
+            srv.discover_social_avatar_url("bilibili", "bili:946974", "https://space.bilibili.com/946974"),
+            Some("http://127.0.0.1:12345/discover-avatar?platform=bilibili&key=946974&token=tok123".to_string())
+        );
+        assert_eq!(
+            srv.discover_social_avatar_url("weibo", "uid:1749127163", "https://weibo.com/u/1749127163"),
+            Some("http://127.0.0.1:12345/discover-avatar?platform=weibo&key=1749127163&token=tok123".to_string())
+        );
+        assert_eq!(
+            srv.discover_social_avatar_url("hn", "HN Front Page", "https://news.ycombinator.com/"),
+            Some("http://127.0.0.1:12345/site-favicon?host=news.ycombinator.com&token=tok123".to_string())
+        );
+        assert!(!is_valid_discover_avatar_key("x", "../admin"));
+        assert!(!is_valid_discover_avatar_key("bilibili", "abc"));
+        assert!(!is_valid_discover_avatar_key("unknown", "foo"));
+    }
+
+    #[test]
+    fn rss_and_og_image_extractors_and_avatar_cache_round_trip() {
+        let xml = r#"<rss><channel><title>新智元</title><image>
+            <url><![CDATA[http://wx.qlogo.cn/mmhead/abc123/0?a=1&amp;b=2]]></url>
+            <title>新智元</title>
+        </image></channel></rss>"#;
+        assert_eq!(
+            extract_rss_channel_image_url(xml).as_deref(),
+            Some("https://wx.qlogo.cn/mmhead/abc123/0?a=1&b=2")
+        );
+        let evil_xml = r#"<rss><channel><image><url>https://127.0.0.1/secret.png</url></image></channel></rss>"#;
+        assert_eq!(extract_rss_channel_image_url(evil_xml), None);
+
+        let html = r#"<html><head><meta property="og:image" content="https://i.pinimg.com/280x280_RS/ab/cd.jpg"/></head></html>"#;
+        assert_eq!(
+            extract_og_image_url(html, &["pinimg.com"]).as_deref(),
+            Some("https://i.pinimg.com/280x280_RS/ab/cd.jpg")
+        );
+        assert_eq!(extract_og_image_url(html, &["ruguoapp.com"]), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(read_avatar_cache(dir.path(), "x", "karpathy"), FaviconCacheEntry::Expired));
+        write_avatar_cache_miss(dir.path(), "x", "karpathy");
+        assert!(matches!(read_avatar_cache(dir.path(), "x", "karpathy"), FaviconCacheEntry::Miss));
+        let mut jpeg = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+        jpeg.resize(128, 0x42);
+        assert_eq!(detect_avatar_mime(&jpeg, "application/octet-stream").as_deref(), Some("image/jpeg"));
+        write_avatar_cache_hit(dir.path(), "x", "karpathy", &jpeg, "image/jpeg");
+        match read_avatar_cache(dir.path(), "x", "karpathy") {
+            FaviconCacheEntry::Hit(bytes, mime) => {
+                assert_eq!(bytes, jpeg);
+                assert_eq!(mime, "image/jpeg");
+            }
+            _ => panic!("expected avatar cache hit"),
+        }
     }
 }

@@ -7148,6 +7148,7 @@ pub async fn list_readwise_leaderboard(
 
     let total = catalog.len();
     catalog.truncate(limit.clamp(1, 250));
+    enrich_social_person_avatars(state, &mut catalog);
     Ok(json!({
         "items": catalog,
         "total": total,
@@ -7951,6 +7952,55 @@ pub async fn list_jike_following(
     }))
 }
 
+pub(crate) fn enrich_social_person_avatars(state: &SipState, people: &mut [SocialSearchPerson]) {
+    if people.iter().all(|p| p.avatar.as_deref().is_some_and(|s| !s.trim().is_empty())) {
+        return;
+    }
+    let mut saved_avatars = std::collections::HashMap::<String, String>::new();
+    if let Ok(feeds) = state.rss_db.lock().list_personal_feeds() {
+        for f in feeds {
+            if let Some(av) = f.avatar_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let proxied = if av.starts_with("http://127.0.0.1:") {
+                    av.to_string()
+                } else {
+                    state.book_server.proxy_image_url(av)
+                };
+                saved_avatars.insert(
+                    f.url.trim().trim_end_matches('/').to_ascii_lowercase(),
+                    proxied,
+                );
+            }
+        }
+    }
+    if let Ok(shows) = subcast_core::db::list_shows(&state.subcast.db.lock()) {
+        for s in shows {
+            if let Some(cov) = s.cover.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                let proxied = if cov.starts_with("http://127.0.0.1:") {
+                    cov.to_string()
+                } else {
+                    state.book_server.proxy_image_url(cov)
+                };
+                saved_avatars
+                    .entry(s.feed_url.trim().trim_end_matches('/').to_ascii_lowercase())
+                    .or_insert(proxied);
+            }
+        }
+    }
+    for p in people.iter_mut() {
+        if p.avatar.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            continue;
+        }
+        let key = p.input_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if let Some(saved) = saved_avatars.get(&key) {
+            p.avatar = Some(saved.clone());
+            continue;
+        }
+        p.avatar = state
+            .book_server
+            .discover_social_avatar_url(&p.platform, &p.handle, &p.input_url);
+    }
+}
+
 pub async fn search_people(
     state: &SipState,
     query: &str,
@@ -7990,6 +8040,7 @@ pub async fn search_people(
         for p in &mut picks {
             p.subscribed = subscribed_urls.contains(&p.input_url.to_ascii_lowercase());
         }
+        enrich_social_person_avatars(state, &mut picks);
         return Ok(json!({
             "results": picks,
             "curatedOnly": true,
@@ -8319,6 +8370,7 @@ pub async fn search_people(
         |p| p.platform.as_str(),
     );
     results.truncate(max_total);
+    enrich_social_person_avatars(state, &mut results);
     let total = results.len();
     Ok(json!({
         "results": results,

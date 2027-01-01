@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on assets/independent-blogs.json.gz, assets/bestblogs-wechat.json, assets/qiaomu-source-descriptions.json, subcast_core::picks, serde
- * [OUTPUT]: 统一检索精选源、公众号、独立博客和节目。返回当前页和匹配总数。
+ * [OUTPUT]: 统一检索精选源、公众号、独立博客和节目。返回当前页和匹配总数；`query_discovery_random` 支持全量目录随机抽样（独立博客合并精选与全部 2900+ 源并避开当前批次）。
  * [POS]: 桌面端按匹配偏移翻页。命令行与 MCP 复用首屏入口。新公众号只接受主动订阅。旧地址迁移保持原范围。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -352,9 +352,130 @@ pub fn query_discovery_page(
     (items, total)
 }
 
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+pub fn query_discovery_random(
+    collection: &str,
+    limit: usize,
+    seed: u64,
+    exclude_urls: &[String],
+) -> (Vec<DiscoveryItem>, usize) {
+    static RANDOM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    let mut pool: Vec<DiscoveryItem> = match collection {
+        "blogs" => {
+            let mut seen = std::collections::HashSet::new();
+            let mut merged = Vec::with_capacity(independent_blogs().len() + 16);
+            for item in featured_rss().into_iter().chain(independent_blogs().iter().cloned()) {
+                let key = item.url.trim().trim_end_matches('/').to_ascii_lowercase();
+                if seen.insert(key) {
+                    merged.push(item);
+                }
+            }
+            merged
+        }
+        "featured" => featured_rss(),
+        "wechat" => wechat_rss(),
+        "media" => media_picks(),
+        _ => {
+            let mut all = featured_rss();
+            all.extend(wechat_rss());
+            all.extend(media_picks());
+            all
+        }
+    };
+
+    let total = pool.len();
+    let take = limit.clamp(1, 5_000).min(total);
+    if take == 0 {
+        return (Vec::new(), 0);
+    }
+
+    let exclude: std::collections::HashSet<String> = exclude_urls
+        .iter()
+        .map(|u| u.trim().trim_end_matches('/').to_ascii_lowercase())
+        .filter(|u| !u.is_empty())
+        .collect();
+
+    if !exclude.is_empty() {
+        let filtered: Vec<DiscoveryItem> = pool
+            .iter()
+            .filter(|it| {
+                let key = it.url.trim().trim_end_matches('/').to_ascii_lowercase();
+                !exclude.contains(&key)
+            })
+            .cloned()
+            .collect();
+        if filtered.len() >= take {
+            pool = filtered;
+        }
+    }
+
+    let mut rng = if seed != 0 {
+        seed
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x5A5A_5A5A_5A5A_5A5A);
+        let seq = RANDOM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    };
+    if rng == 0 {
+        rng = 0xD1B5_4A32_D192_ED03;
+    }
+
+    let n = pool.len();
+    for i in 0..take {
+        let span = (n - i) as u64;
+        let j = i + (splitmix64(&mut rng) % span) as usize;
+        pool.swap(i, j);
+    }
+    pool.truncate(take);
+    (pool, total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_blog_shuffle_draws_from_full_catalog_and_respects_exclusions() {
+        let featured_urls: std::collections::HashSet<String> = featured_rss()
+            .into_iter()
+            .map(|it| it.url.trim().trim_end_matches('/').to_ascii_lowercase())
+            .collect();
+        let (batch_a, total_a) = query_discovery_random("blogs", 6, 42, &[]);
+        assert_eq!(batch_a.len(), 6);
+        assert!(total_a >= independent_blogs().len());
+        assert!(
+            batch_a.iter().any(|it| {
+                let key = it.url.trim().trim_end_matches('/').to_ascii_lowercase();
+                !featured_urls.contains(&key)
+            }),
+            "expected random blog shuffle to sample beyond curated featured_rss"
+        );
+
+        let exclude: Vec<String> = batch_a.iter().map(|it| it.url.clone()).collect();
+        let (batch_b, total_b) = query_discovery_random("blogs", 6, 42, &exclude);
+        assert_eq!(total_b, total_a);
+        assert_eq!(batch_b.len(), 6);
+        let ids_a: std::collections::HashSet<&str> = batch_a.iter().map(|it| it.id.as_str()).collect();
+        assert!(
+            batch_b.iter().all(|it| !ids_a.contains(it.id.as_str())),
+            "expected excluded URLs not to repeat in next shuffle batch"
+        );
+
+        let (batch_c, _) = query_discovery_random("blogs", 6, 99999, &[]);
+        let ids_c: std::collections::HashSet<&str> = batch_c.iter().map(|it| it.id.as_str()).collect();
+        assert_ne!(ids_a, ids_c, "expected different seeds to produce different batches");
+    }
 
     #[test]
     fn blog_pages_cover_the_catalog_and_all_filtered_matches() {

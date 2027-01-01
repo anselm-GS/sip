@@ -1,6 +1,6 @@
 /**
  * [INPUT]: discoverSearch 按原顺序索引 RSS 和节目订阅地址。PinterestSearch 在站内网页展示图片。DiscoverHeader 固定搜索和分类。DiscoverTedOverview 按需读取演讲。使用指南通过 activeChannel.tab 直达博客、音视频与图书。本地音视频导入提示从 Finder 复制路径。显示任务操作。recognition 选择本机模型。SIP_ACCENT 提供品牌橙。depends on nsh primitives, Input from "nsh/base", sipApi, appStore, DiscoverPrimitives, DiscoverSocialTab, DiscoverManageTab, WechatCatalogPanel, DiscoverBooksPanel, VideoPlatformHub, PreviewDrawer, JikeFollowsDialog, Icons, format utilities
- * [OUTPUT]: Pinterest 范围联动图库、画板与站内搜图。精读返回复用原搜索结果和滚动位置。按节目语言和主题标签区分中文、AI 与视频。博客目录按筛选结果分页。后续页失败可原地重试。分开读取媒体、博客和专题目录。单个目录可重试。按分类保存滚动位置。查询与预览各自返回。跨栏目保留推荐与重试状态。换词立即作废旧结果。区分零条结果与分区请求失败。保留原词和重试入口。exports DiscoverView clean bookstore-style scrollable discovery workspace with unified editorial cards, compact top bar, in-place preview browsing, live search, and 8 harmonized discovery tabs
+ * [OUTPUT]: 精选页独立博客与重点播客均支持全库随机「换一批」（导出 `pickRandomBatch`），公众号与博客卡片透传真实头像/站点图标。Pinterest 范围联动图库、画板与站内搜图。精读返回复用原搜索结果和滚动位置。按节目语言和主题标签区分中文、AI 与视频。博客目录按筛选结果分页。后续页失败可原地重试。分开读取媒体、博客和专题目录。单个目录可重试。按分类保存滚动位置。查询与预览各自返回。跨栏目保留推荐与重试状态。换词立即作废旧结果。区分零条结果与分区请求失败。保留原词和重试入口。exports DiscoverView clean bookstore-style scrollable discovery workspace with unified editorial cards, compact top bar, in-place preview browsing, live search, and 8 harmonized discovery tabs
  * [POS]: Full-width Studio view inside SipShell reachable from Sidebar「探索发现」、专栏管理或「+」icon
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -200,6 +200,28 @@ const isLazyDualModeScope = (s: DiscoverSearchScope) =>
 
 const localJob = signal("");
 
+export function pickRandomBatch<T>(
+  pool: readonly T[],
+  count: number,
+  excludeKeys: ReadonlySet<string>,
+  keyOf: (item: T) => string,
+): T[] {
+  const take = Math.min(Math.max(0, count), pool.length);
+  if (take === 0) return [];
+  const filtered =
+    excludeKeys.size > 0
+      ? pool.filter((item) => !excludeKeys.has(keyOf(item)))
+      : [...pool];
+  const candidates = filtered.length >= take ? [...filtered] : [...pool];
+  for (let i = 0; i < take; i++) {
+    const j = i + Math.floor(Math.random() * (candidates.length - i));
+    const tmp = candidates[i];
+    candidates[i] = candidates[j];
+    candidates[j] = tmp;
+  }
+  return candidates.slice(0, take);
+}
+
 export function DiscoverView(props: { register:(finder:DiscoverFinder|null)=>void }) {
   const initialReturn = pendingDiscoverReturn();
   if (initialReturn) pendingDiscoverReturn.set(null);
@@ -310,7 +332,10 @@ export function DiscoverView(props: { register:(finder:DiscoverFinder|null)=>voi
   // Filters & bottom import drawers
   const mediaTopic = signal<MediaTopic>("全部");
   const overviewMediaFilter = signal<"all" | "indie" | "video">("all");
-  const featuredBlogPage = signal(0);
+  const overviewMediaShuffled = signal<DiscoveryItem[] | null>(null);
+  const shuffledBlogs = signal<DiscoveryItem[] | null>(null);
+  const shufflingBlogs = signal(false);
+  let blogShuffleSeq = 0;
   const resultCategoryFilter = signal<"all" | "people" | "books" | "media" | "qiaomu" | "social" | "rss">("all");
   const qiaomuDivider = signal<string>("全部");
   const qiaomuLocalQuery = signal("");
@@ -1033,21 +1058,55 @@ export function DiscoverView(props: { register:(finder:DiscoverFinder|null)=>voi
     return matchingPicks(q, "all", "all").slice(0, 10);
   });
 
-  const overviewMediaItems = computed(() => {
+  const overviewMediaPool = computed(() => {
     const list = mediaPicks();
     const f = overviewMediaFilter();
-    if (f === "indie") return list.filter((p) => !p.isVideo).slice(0, 8);
-    if (f === "video") return list.filter((p) => p.isVideo).slice(0, 8);
-    return list.slice(0, 8);
+    if (f === "indie") return list.filter((p) => !p.isVideo);
+    if (f === "video") return list.filter((p) => p.isVideo);
+    return list;
+  });
+
+  const overviewMediaItems = computed(() => {
+    const custom = overviewMediaShuffled();
+    if (custom) return custom;
+    return overviewMediaPool().slice(0, 8);
   });
 
   const overviewBlogSlice = computed(() => {
-    const all = featuredRss();
-    if (all.length <= 6) return all;
-    const pages = Math.ceil(all.length / 6);
-    const page = featuredBlogPage() % pages;
-    return all.slice(page * 6, page * 6 + 6);
+    const custom = shuffledBlogs();
+    if (custom && custom.length > 0) return custom;
+    return featuredRss().slice(0, 6);
   });
+
+  async function shuffleOverviewBlogs() {
+    if (shufflingBlogs()) return;
+    const seq = ++blogShuffleSeq;
+    const excludeUrls = overviewBlogSlice().map((b) => b.url);
+    const excludeSet = new Set(excludeUrls);
+    shufflingBlogs.set(true);
+    try {
+      const seed = ((Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0) || 1;
+      const res = await sipApi.queryDiscovery("blogs", "", 6, 0, {
+        shuffle: true,
+        seed,
+        excludeUrls,
+      });
+      if (seq !== blogShuffleSeq) return;
+      if (res.items.length > 0) {
+        shuffledBlogs.set(res.items);
+        if (res.total > 0) blogTotal.set(res.total);
+        return;
+      }
+    } catch {
+      if (seq !== blogShuffleSeq) return;
+    } finally {
+      if (seq === blogShuffleSeq) shufflingBlogs.set(false);
+    }
+    const fallbackPool = blogItems().length > 6 ? blogItems() : featuredRss();
+    if (fallbackPool.length > 0) {
+      shuffledBlogs.set(pickRandomBatch(fallbackPool, 6, excludeSet, (x) => x.url));
+    }
+  }
 
   const catalog = computed(() => {
     const groups = new Map<string, QiaomuSource[]>();
@@ -1279,7 +1338,8 @@ export function DiscoverView(props: { register:(finder:DiscoverFinder|null)=>voi
         title={props.item.name}
         badge={cleaned.badge}
         summary={cleaned.summary || undefined}
-        siteUrl={props.item.collection === "wechat" ? undefined : props.item.url}
+        avatar={props.item.cover}
+        siteUrl={props.item.collection === "wechat" ? undefined : props.item.site || props.item.url}
         monogramTone={props.tone ?? "auto"}
         subscribed={done}
         busy={busy}
@@ -2186,7 +2246,10 @@ export function DiscoverView(props: { register:(finder:DiscoverFinder|null)=>voi
                                   role="button"
                                   accessibilityLabel={chip().label}
                                   accessibilityState={{ selected: on() }}
-                                  onPress={() => overviewMediaFilter.set(chip().id)}
+                                  onPress={() => {
+                                    overviewMediaFilter.set(chip().id);
+                                    overviewMediaShuffled.set(null);
+                                  }}
                                   style={{ cursor: "pointer", height: 26 }}
                                   class={
                                     on()
@@ -2209,15 +2272,32 @@ export function DiscoverView(props: { register:(finder:DiscoverFinder|null)=>voi
                           </Each>
                         </View>
                       </View>
-                      <View
-                        role="button"
-                        style={{ cursor: "pointer", flexShrink: 0 }}
-                        onPress={() => activeTab.set("media")}
-                        class="rounded-lg px-2 py-1 hover:bg-accent active:opacity-75"
-                      >
-                        <Text class="text-[12px] font-medium text-sip-accent">
-                          {mediaPicks().length ? `全部 ${mediaPicks().length} 档 →` : t("discover.catalogAllMedia")}
-                        </Text>
+                      <View class="flex-row items-center gap-1.5" style={{ flexShrink: 0 }}>
+                        <If when={overviewMediaPool().length > 8}>
+                          <SipButton
+                            testID="discover-overview-media-shuffle"
+                            size="xs"
+                            variant="ghost"
+                            icon={RefreshCw}
+                            label="换一批"
+                            onPress={() => {
+                              const cur = new Set(overviewMediaItems().map((x) => x.id));
+                              overviewMediaShuffled.set(
+                                pickRandomBatch(overviewMediaPool(), 8, cur, (x) => x.id),
+                              );
+                            }}
+                          />
+                        </If>
+                        <View
+                          role="button"
+                          style={{ cursor: "pointer" }}
+                          onPress={() => activeTab.set("media")}
+                          class="rounded-lg px-2 py-1 hover:bg-accent active:opacity-75"
+                        >
+                          <Text class="text-[12px] font-medium text-sip-accent">
+                            {mediaPicks().length ? `全部 ${mediaPicks().length} 档 →` : t("discover.catalogAllMedia")}
+                          </Text>
+                        </View>
                       </View>
                     </View>
 
@@ -2360,13 +2440,15 @@ export function DiscoverView(props: { register:(finder:DiscoverFinder|null)=>voi
                         </Text>
                       </View>
                       <View class="flex-row items-center gap-1.5" style={{ flexShrink: 0 }}>
-                        <If when={featuredRss().length > 6}>
+                        <If when={(blogTotal() || featuredRss().length) > 6}>
                           <SipButton
+                            testID="discover-overview-blogs-shuffle"
                             size="xs"
                             variant="ghost"
                             icon={RefreshCw}
                             label="换一批"
-                            onPress={() => featuredBlogPage.update((p) => p + 1)}
+                            loading={shufflingBlogs}
+                            onPress={() => void shuffleOverviewBlogs()}
                           />
                         </If>
                         <View

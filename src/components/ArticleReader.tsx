@@ -3947,43 +3947,6 @@ export function ArticleReader(props: {
                 </View>
               </If>
 
-              {/* Control 0c: Quick Article Image Toggle (icon-only, syncs sipSettings.showImages) */}
-              <View
-                testID="article-toggle-images"
-                accessibilityLabel={t(effectiveShowImages() ? "reader.hideImages" : "reader.showImages")}
-                accessibilityState={{ selected: !effectiveShowImages() }}
-                onPress={() => {
-                  const id = art().id;
-                  if (sipSettings().showImages) {
-                    revealImagesArticleId.set(null);
-                    void updateSipTypography({ showImages: false });
-                  } else if (revealImagesArticleId() === id) {
-                    revealImagesArticleId.set(null);
-                  } else {
-                    void updateSipTypography({ showImages: true });
-                  }
-                }}
-                role="button"
-                tooltip={
-                  <SipTooltip
-                    label={() => t(effectiveShowImages() ? "reader.hideImages" : "reader.showImages")}
-                  />
-                }
-                activeStyle={sipIconPressStyle(false)}
-                style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H, ...sipButtonTransition() }}
-                class={
-                  !effectiveShowImages()
-                    ? "items-center justify-center rounded-md bg-[#F2F1EE] dark:bg-[#252421]"
-                    : "items-center justify-center rounded-md hover:bg-accent"
-                }
-              >
-                <Ico
-                  icon={effectiveShowImages() ? ImageIcon : ImageOff}
-                  size={14}
-                  class={!effectiveShowImages() ? "text-sip-accent" : "text-muted-foreground"}
-                />
-              </View>
-
               {/* Control 1: Typography Aa Popover */}
               <View ref={typoOpenAnchor.ref}
                 testID="article-typography"
@@ -4153,8 +4116,15 @@ export function ArticleReader(props: {
               label={() => t(effectiveShowImages() ? "reader.hideImages" : "reader.showImages")}
               onPress={() => {
                 moreOpen.set(false);
-                revealImagesArticleId.set(null);
-                void updateSipTypography({ showImages: !sipSettings().showImages });
+                const id = activeArticle()?.id;
+                if (sipSettings().showImages) {
+                  revealImagesArticleId.set(null);
+                  void updateSipTypography({ showImages: false });
+                } else if (id && revealImagesArticleId() === id) {
+                  revealImagesArticleId.set(null);
+                } else {
+                  void updateSipTypography({ showImages: true });
+                }
               }}
             />
             <If when={Boolean(articleSequence().next || articleSequence().more)}>
