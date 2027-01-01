@@ -175,10 +175,11 @@ sip_prepare_macos_dmg_assets() {
     fi
     rmdir "$lock_dir" 2>/dev/null || true
   fi
-  mkdir -p "$OUT_DIR" || return 1
-  local bg1="$OUT_DIR/dmg-bg-1x.png"
-  local bg2="$OUT_DIR/dmg-bg-2x.png"
-  local bg_tiff="$OUT_DIR/dmg-background.tiff"
+  local bg_dir="$ROOT_DIR/.nsh/dmg-assets"
+  mkdir -p "$bg_dir" || return 1
+  local bg1="$bg_dir/dmg-bg-1x.png"
+  local bg2="$bg_dir/dmg-bg-2x.png"
+  local bg_tiff="$bg_dir/dmg-background.tiff"
   swift "$bg_script" "$bg1" "$bg2" || { rm -f "$bg1" "$bg2"; return 1; }
   tiffutil -cathidpicheck "$bg1" "$bg2" -out "$bg_tiff" >/dev/null || { rm -f "$bg1" "$bg2" "$bg_tiff"; return 1; }
   rm -f "$bg1" "$bg2"
@@ -189,7 +190,7 @@ sip_create_macos_dmg() {
   local stage_kb dmg_mb
   local settings_script="$ROOT_DIR/scripts/dmg-settings.py"
   local dmg_venv="${SIP_DMG_VENV:-$HOME/.cache/sip-dmgbuild-venv}"
-  local bg_tiff="$OUT_DIR/dmg-background.tiff"
+  local bg_tiff="$ROOT_DIR/.nsh/dmg-assets/dmg-background.tiff"
   if [[ "${SIP_DMG_PLAIN:-0}" != "1" && -f "$settings_script" ]]; then
     if [[ ! -x "$dmg_venv/bin/dmgbuild" || ! -s "$bg_tiff" ]]; then
       sip_prepare_macos_dmg_assets || return 1
