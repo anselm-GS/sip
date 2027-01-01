@@ -644,7 +644,7 @@ export function SettingsView(props: {
             </View>
           </If>
         </View>
-        <If when={() => Boolean(settingsReturnTarget())}>
+        <If when={Boolean(settingsReturnTarget())}>
           <View
             testID="settings-back-btn"
             role="button" accessibilityLabel={t("common.backToBrowse")}

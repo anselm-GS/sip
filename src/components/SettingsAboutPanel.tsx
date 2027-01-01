@@ -1,6 +1,6 @@
 /**
  * [INPUT]: macosInstall 状态在 macOS 磁盘镜像或只读运行时展示一键移入入口。updaterPhase 切换操作区。updaterState 只向进度条和状态文字提供下载进度。desktopFiles 提供本机路径或文件操作文案。SettingsJump 接收设置卡片位置。SIP_ACCENT 提供品牌橙。depends on ArtControls, nsh primitives (effect, Image, openUrl, signal, Text, View), Input from "nsh/base", store/updater (global auto-updater singleton with background download, installOnQuit, skip-version, and speed/ETA telemetry), utils/updater (formatUpdateBytes, formatLastChecked), SettingsPrimitives (SettingsSwitchRow), bundled QR assets (about-wechat-qr.jpg, about-reward-qr.png), sipApi, appStore, Icons
- * [OUTPUT]: Windows 可切换后台更新，仅显示正式版。关于页只显示实际读到的版本。书源开关遮蔽输入。开启时校验口令，关闭时清空输入。下载按钮首帧显示忙碌态。分类查看和清理磁盘缓存。列出阅读与播放快捷键。关于页提供使用指南入口与全局后台增量自动更新（支持自动静默下载与退出时安装、实时速度/ETA进度条、离开页面不中断、可取消、跳过此版本、智能错误诊断与断点续传重试、GitHub 手动下载兜底）。exports SettingsGeneralSection and SettingsAboutSection
+ * [OUTPUT]: 关于页仅检查正式版并可切换后台下载，只显示实际读到的版本。macOS 仅在确需移入「应用程序」时展示横幅。书源开关遮蔽输入。开启时校验口令，关闭时清空输入。下载按钮首帧显示忙碌态。分类查看和清理磁盘缓存。列出阅读与播放快捷键。关于页提供使用指南入口与全局后台增量自动更新（支持自动静默下载与退出时安装、实时速度/ETA进度条、离开页面不中断、可取消、跳过此版本、智能错误诊断与断点续传重试、GitHub 手动下载兜底）。exports SettingsGeneralSection and SettingsAboutSection
  * [POS]: Network/General and About/Update sections inside standalone SettingsView
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -26,7 +26,6 @@ import {
   autoDownloadUpdates,
   availableUpdate,
   updaterPhase,
-  betaChannelEnabled,
   cancelUpdateDownload,
   checkForUpdatesNow,
   downloadActiveUpdate,
@@ -35,7 +34,6 @@ import {
   restartToApplyUpdate,
   scheduleInstallOnQuit,
   setAutoDownloadUpdates,
-  setBetaChannelEnabled,
   skipCurrentUpdate,
   updaterRunningPkg,
   updaterShellInfo,
@@ -691,76 +689,63 @@ export function SettingsAboutSection() {
             checked={autoDownloadUpdates}
             onToggle={() => setAutoDownloadUpdates(!autoDownloadUpdates())}
           />
-          <If when={!windows}>
-            <SettingsSwitchRow
-              testID="about-beta-channel-switch"
-              borderedTop
-              title="加入抢先体验频道（Beta）"
-              desc="抢先体验测试版（仍经签名校验），随时可切回正式版。"
-              checked={betaChannelEnabled}
-              onToggle={() => setBetaChannelEnabled(!betaChannelEnabled())}
-            />
-          </If>
         </View>
 
         {/* macOS Disk Image / Read-Only Install Notice */}
-        <If when={() => Boolean(!windows && macosInstallStatus()?.needsMove)}>
-          {() => {
-            const status = () => macosInstallStatus()!;
-            return (
-              <View
-                testID="about-macos-install-banner"
-                class="rounded-xl bg-sip-dot/10 border border-[#E5D6C0] dark:border-[#3D3124] px-4 py-3 gap-2"
-              >
-                <View class="flex-row items-center justify-between gap-3">
-                  <View class="flex-1 min-w-0 gap-0.5">
-                    <Text class="text-[12.5px] font-semibold text-foreground">
-                      {() => t("macInstall.aboutTitle")}
-                    </Text>
-                    <Text class="text-[11.5px] text-muted-foreground">
-                      {() => t("macInstall.aboutDesc")}
-                    </Text>
-                  </View>
-                  <If
-                    when={() => status().canAutoMove}
-                    else={
-                      <SipButton
-                        testID="about-macos-open-apps-btn"
-                        size="sm"
-                        variant="primary"
-                        icon={FolderOpen}
-                        label={() => t("macInstall.openBtn")}
-                        onPress={() => void openMacosApplicationsFolder()}
-                      />
-                    }
-                  >
+        <If when={!windows && macosInstallStatus()?.needsMove ? macosInstallStatus() : null}>
+          {(status) => (
+            <View
+              testID="about-macos-install-banner"
+              class="rounded-xl bg-sip-dot/10 border border-[#E5D6C0] dark:border-[#3D3124] px-4 py-3 gap-2"
+            >
+              <View class="flex-row items-center justify-between gap-3">
+                <View class="flex-1 min-w-0 gap-0.5">
+                  <Text class="text-[12.5px] font-semibold text-foreground">
+                    {() => t("macInstall.aboutTitle")}
+                  </Text>
+                  <Text class="text-[11.5px] text-muted-foreground">
+                    {() => t("macInstall.aboutDesc")}
+                  </Text>
+                </View>
+                <If
+                  when={status().canAutoMove}
+                  else={
                     <SipButton
-                      testID="about-macos-move-btn"
+                      testID="about-macos-open-apps-btn"
                       size="sm"
                       variant="primary"
-                      loading={macosInstallMoving}
-                      loadingLabel={t("macInstall.moving")}
-                      safetyTimeoutMs={0}
-                      label={() => t("macInstall.moveBtn")}
-                      onPress={() => void moveMacosAppToApplications()}
+                      icon={FolderOpen}
+                      label={() => t("macInstall.openBtn")}
+                      onPress={() => void openMacosApplicationsFolder()}
                     />
-                  </If>
-                </View>
-                <If when={() => Boolean(macosInstallError())}>
-                  <View class="flex-row items-start gap-2 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/70 px-3 py-2">
-                    <Ico
-                      icon={AlertCircle}
-                      size={13}
-                      class="text-red-600 dark:text-red-400 shrink-0 mt-0.5"
-                    />
-                    <Text class="text-[11.5px] leading-[17px] text-red-800 dark:text-red-200 flex-1">
-                      {() => macosInstallError() ?? ""}
-                    </Text>
-                  </View>
+                  }
+                >
+                  <SipButton
+                    testID="about-macos-move-btn"
+                    size="sm"
+                    variant="primary"
+                    loading={macosInstallMoving}
+                    loadingLabel={t("macInstall.moving")}
+                    safetyTimeoutMs={0}
+                    label={() => t("macInstall.moveBtn")}
+                    onPress={() => void moveMacosAppToApplications()}
+                  />
                 </If>
               </View>
-            );
-          }}
+              <If when={Boolean(macosInstallError())}>
+                <View class="flex-row items-start gap-2 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/70 px-3 py-2">
+                  <Ico
+                    icon={AlertCircle}
+                    size={13}
+                    class="text-red-600 dark:text-red-400 shrink-0 mt-0.5"
+                  />
+                  <Text class="text-[11.5px] leading-[17px] text-red-800 dark:text-red-200 flex-1">
+                    {() => macosInstallError() ?? ""}
+                  </Text>
+                </View>
+              </If>
+            </View>
+          )}
         </If>
 
         {/* Update Status Banner: Up to Date */}

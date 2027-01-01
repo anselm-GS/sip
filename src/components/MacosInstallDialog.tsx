@@ -25,9 +25,8 @@ import { SipDialog, SipDialogFooter } from "./SipDialog";
 
 export function MacosInstallDialog() {
   return (
-    <If when={() => macosInstallPromptOpen() && Boolean(macosInstallStatus()?.needsMove)}>
-      {() => {
-        const status = () => macosInstallStatus()!;
+    <If when={macosInstallPromptOpen() && macosInstallStatus()?.needsMove ? macosInstallStatus() : null}>
+      {(status) => {
         const replaceKind = () => macosInstallReplaceKind(status());
 
         return (
@@ -44,7 +43,7 @@ export function MacosInstallDialog() {
                 {() => t(macosInstallBodyKey(status().reason))}
               </Text>
 
-              <If when={() => replaceKind() !== "none"}>
+              <If when={replaceKind() !== "none"}>
                 <View class="rounded-xl border border-border bg-sidebar/70 px-3.5 py-2.5">
                   <Text class="text-[12px] leading-[18px] text-muted-foreground">
                     {() => {
@@ -62,19 +61,19 @@ export function MacosInstallDialog() {
                 </View>
               </If>
 
-              <If when={() => status().canAutoMove && Boolean(status().targetDir) && status().targetDir !== "/Applications"}>
+              <If when={status().canAutoMove && Boolean(status().targetDir) && status().targetDir !== "/Applications"}>
                 <Text class="text-[11.5px] leading-[17px] text-muted-foreground">
                   {() => status().targetPath ?? status().targetDir ?? ""}
                 </Text>
               </If>
 
-              <If when={() => !status().canAutoMove}>
+              <If when={!status().canAutoMove}>
                 <Text class="text-[12px] leading-[18px] text-muted-foreground">
                   {() => t("macInstall.manualHint")}
                 </Text>
               </If>
 
-              <If when={() => Boolean(macosInstallError())}>
+              <If when={Boolean(macosInstallError())}>
                 <View class="flex-row items-start gap-2 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/70 px-3 py-2">
                   <Ico
                     icon={AlertCircle}
@@ -100,7 +99,7 @@ export function MacosInstallDialog() {
                     onPress={dismissMacosInstallPrompt}
                   />
                   <If
-                    when={() => status().canAutoMove}
+                    when={status().canAutoMove}
                     else={
                       <SipButton
                         testID="macos-install-open-apps-btn"

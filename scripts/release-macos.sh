@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# [INPUT]: sip-native 的精确版本与本机 NSH CLI。rustup 所选的工具链与 ext/sip-cli/launcher.rs。release.sh 的签名应用、架构、归档路径和 Apple 公证配置（优先文件型 App Store Connect API Key `.p8`，回退 Keychain profile）。
-# [OUTPUT]: 本次构建使用原生 Cargo 和同版 LLVM。sip_resolve_notary_auth 统一解析免锁屏 `.p8` 公证参数与 Keychain 回退。应用和镜像逐步验收。失败时停止该架构，保留首个错误。仅缓存和移交通过公证的产物。
+# [INPUT]: sip-native 的精确版本与本机 NSH CLI。rustup 所选的工具链与 ext/sip-cli/launcher.rs。release.sh 的签名应用、架构、归档路径、dmg-background.swift/dmg-settings.py 和 Apple 公证配置（优先文件型 App Store Connect API Key `.p8`，回退 Keychain profile）。
+# [OUTPUT]: 本次构建使用原生 Cargo 和同版 LLVM。sip_resolve_notary_auth 统一解析免锁屏 `.p8` 公证参数与 Keychain 回退。sip_prepare_macos_dmg_assets 与 sip_create_macos_dmg 渲染 HiDPI 拖拽安装背景并用 dmgbuild 制作布局 DMG（单测或 SIP_DMG_PLAIN=1 时回退 hdiutil）。应用和镜像逐步验收。失败时停止该架构，保留首个错误。仅缓存和移交通过公证的产物。
 # [POS]: 本机安装和发布共用工具链选择。仅 release.sh 调用公证。每个子任务只写所属架构的文件。
 # [PROTOCOL]: Update this header on change, then check AGENTS.md
 # -- 打包前核对 CLI、宿主与原生库使用同一补丁版本。 --
@@ -137,6 +137,85 @@ notarize() {
   fi
 }
 
+# 预备跨工作树共享的 dmgbuild venv 与 HiDPI 背景图；无模板脚本或 SIP_DMG_PLAIN=1 时跳过。
+sip_prepare_macos_dmg_assets() {
+  if [[ "${SIP_DMG_PLAIN:-0}" == "1" ]]; then
+    return 0
+  fi
+  local bg_script="$ROOT_DIR/scripts/dmg-background.swift"
+  local settings_script="$ROOT_DIR/scripts/dmg-settings.py"
+  if [[ ! -f "$bg_script" || ! -f "$settings_script" ]]; then
+    return 0
+  fi
+  local dmg_venv="${SIP_DMG_VENV:-$HOME/.cache/sip-dmgbuild-venv}"
+  local lock_dir="${dmg_venv}.lock"
+  local waited=0
+  if [[ ! -x "$dmg_venv/bin/dmgbuild" ]]; then
+    mkdir -p "$(dirname "$dmg_venv")" || return 1
+    while ! mkdir "$lock_dir" 2>/dev/null; do
+      if [[ -x "$dmg_venv/bin/dmgbuild" ]]; then
+        break
+      fi
+      sleep 0.5
+      waited=$((waited + 1))
+      if (( waited >= 180 )); then
+        echo "❌ 等待 dmgbuild 虚拟环境安装锁超时：$lock_dir" >&2
+        return 1
+      fi
+    done
+    if [[ ! -x "$dmg_venv/bin/dmgbuild" ]]; then
+      if ! (
+        python3 -m venv "$dmg_venv" &&
+        "$dmg_venv/bin/pip" install --quiet "dmgbuild==1.6.5"
+      ); then
+        rmdir "$lock_dir" 2>/dev/null || true
+        echo "❌ 安装 dmgbuild==1.6.5 失败" >&2
+        return 1
+      fi
+    fi
+    rmdir "$lock_dir" 2>/dev/null || true
+  fi
+  mkdir -p "$OUT_DIR" || return 1
+  local bg1="$OUT_DIR/dmg-bg-1x.png"
+  local bg2="$OUT_DIR/dmg-bg-2x.png"
+  local bg_tiff="$OUT_DIR/dmg-background.tiff"
+  swift "$bg_script" "$bg1" "$bg2" || { rm -f "$bg1" "$bg2"; return 1; }
+  tiffutil -cathidpicheck "$bg1" "$bg2" -out "$bg_tiff" >/dev/null || { rm -f "$bg1" "$bg2" "$bg_tiff"; return 1; }
+  rm -f "$bg1" "$bg2"
+}
+
+sip_create_macos_dmg() {
+  local app_bundle="$1" dmg_ver_file="$2" dmg_stage="$3"
+  local stage_kb dmg_mb
+  local settings_script="$ROOT_DIR/scripts/dmg-settings.py"
+  local dmg_venv="${SIP_DMG_VENV:-$HOME/.cache/sip-dmgbuild-venv}"
+  local bg_tiff="$OUT_DIR/dmg-background.tiff"
+  if [[ "${SIP_DMG_PLAIN:-0}" != "1" && -f "$settings_script" ]]; then
+    if [[ ! -x "$dmg_venv/bin/dmgbuild" || ! -s "$bg_tiff" ]]; then
+      sip_prepare_macos_dmg_assets || return 1
+    fi
+    stage_kb="$(du -sk "$app_bundle" | awk '{print $1}')" || return 1
+    # APFS/HFS+ 自动估算在大应用上可能偏小，为文件系统与签名预留 128 MiB。
+    dmg_mb="$((stage_kb / 1024 + 128))"
+    rm -f "$dmg_ver_file" || return 1
+    "$dmg_venv/bin/dmgbuild" -s "$settings_script" \
+      -D "app=$app_bundle" \
+      -D "background=$bg_tiff" \
+      -D "size=${dmg_mb}M" \
+      "Sip" "$dmg_ver_file" || return 1
+    return 0
+  fi
+  rm -rf "$dmg_stage" || return 1
+  mkdir -p "$dmg_stage" || return 1
+  cp -R "$app_bundle" "$dmg_stage/Sip.app" || return 1
+  ln -s /Applications "$dmg_stage/Applications" || return 1
+  # APFS 自动估算在大应用上会低估镜像容量。为文件系统和签名预留空间。
+  stage_kb="$(du -sk "$dmg_stage" | awk '{print $1}')" || return 1
+  dmg_mb="$((stage_kb / 1024 + 128))"
+  hdiutil create -size "${dmg_mb}m" -fs HFS+ -volname "Sip" -srcfolder "$dmg_stage" -ov -format ULFO "$dmg_ver_file" >/dev/null || return 1
+  rm -rf "$dmg_stage" || return 1
+}
+
 # NSH 共用构建目录。签名后，各架构只读写各自的应用和归档。
 finish_macos_arch() {
   local arch="$1" TAR_FILE="$2"
@@ -195,15 +274,7 @@ finish_macos_arch() {
   # 条件中的子 shell 会忽略 errexit。每一步显式退出，避免后续命令掩盖首次失败。
   if ! (
     set -uo pipefail
-    rm -rf "$DMG_STAGE" || exit 1
-    mkdir -p "$DMG_STAGE" || exit 1
-    cp -R "$APP_BUNDLE" "$DMG_STAGE/Sip.app" || exit 1
-    ln -s /Applications "$DMG_STAGE/Applications" || exit 1
-    # APFS 自动估算在大应用上会低估镜像容量。为文件系统和签名预留空间。
-    STAGE_KB="$(du -sk "$DMG_STAGE" | awk '{print $1}')" || exit 1
-    DMG_MB="$((STAGE_KB / 1024 + 128))"
-    hdiutil create -size "${DMG_MB}m" -fs HFS+ -volname "Sip" -srcfolder "$DMG_STAGE" -ov -format ULFO "$DMG_VER_FILE" >/dev/null || exit 1
-    rm -rf "$DMG_STAGE" || exit 1
+    sip_create_macos_dmg "$APP_BUNDLE" "$DMG_VER_FILE" "$DMG_STAGE" || exit 1
     if [[ -n "$SIGN_ID" ]]; then
       codesign --force --sign "$SIGN_ID" --timestamp "$DMG_VER_FILE" || exit 1
     fi

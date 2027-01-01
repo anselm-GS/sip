@@ -1,6 +1,6 @@
 /**
- * [INPUT]: shouldAutoDownload 和 createUpdateProgress 统一手动与后台检查。与设置页共用 NSH platform.os。Windows 只检查签名正式版。NSH 选择差分或完整包。sipApi 核对独立目录。depends on computed, signal, Storage from "nsh", openUrl from "nsh", nsh/updater (checkForPackage, checkForUpdate, downloadPackage, downloadUpdate, installAndRestart, installOnQuit, restartToPackage, runningPackage, shellInfo), resolvedUiLocale from ../utils/i18n, helpers from ../utils/updater, and PendingUpdateCache from ../utils/whatsNew
- * [OUTPUT]: 无法获取外壳版本时返回未知值。updaterPhase 区分传输和不可取消的解包验签。exports UpdaterPhase, UpdaterSnapshot, availableUpdate, updaterState, autoDownloadUpdates, lastUpdateCheckedAt, skippedUpdateKey, updaterShellInfo, updaterRunningPkg, setUpdaterNotifier, hydrateUpdaterPrefs, startUpdaterLifecycle, stopUpdaterLifecycle, checkForUpdatesNow, downloadActiveUpdate, cancelUpdateDownload, restartToApplyUpdate, scheduleInstallOnQuit, skipCurrentUpdate, setAutoDownloadUpdates, and openUpdateDownloadPage
+ * [INPUT]: shouldAutoDownload 和 createUpdateProgress 统一手动与后台检查。与设置页共用 NSH platform.os。统一检查正式版更新。NSH 选择差分或完整包。sipApi 核对独立目录。depends on computed, signal, Storage from "nsh", openUrl from "nsh", nsh/updater (checkForPackage, checkForUpdate, downloadPackage, downloadUpdate, installAndRestart, installOnQuit, restartToPackage, runningPackage, shellInfo), resolvedUiLocale from ../utils/i18n, helpers from ../utils/updater, and PendingUpdateCache from ../utils/whatsNew
+ * [OUTPUT]: 无法获取外壳版本时返回未知值。updaterPhase 区分传输和不可取消的解包验签。betaChannelEnabled 固定为 false 并忽略旧持久化频道，确保统一回归正式版。exports UpdaterPhase, UpdaterSnapshot, availableUpdate, updaterState, autoDownloadUpdates, betaChannelEnabled, lastUpdateCheckedAt, skippedUpdateKey, updaterShellInfo, updaterRunningPkg, setUpdaterNotifier, hydrateUpdaterPrefs, startUpdaterLifecycle, stopUpdaterLifecycle, checkForUpdatesNow, downloadActiveUpdate, cancelUpdateDownload, restartToApplyUpdate, scheduleInstallOnQuit, skipCurrentUpdate, setAutoDownloadUpdates, and openUpdateDownloadPage
  * [POS]: Global singleton auto-updater state machine decoupled from UI mount lifecycle; enforces NSH single-flight lock, 6-hour periodic quiet checks, silent background downloads, installOnQuit staging, speed/ETA telemetry, and Skip-This-Version persistence
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -24,13 +24,10 @@ import {
   classifyUpdateError,
   createUpdateProgress,
   shouldAutoDownload,
-  defaultBetaChannel,
   formatUpdateProgressText,
   isAbortError,
-  isNotFoundError,
   resolveAvailableUpdate,
   resolveWindowsRelease,
-  resolveUpdateChannel,
   SIP_RELEASES_URL,
   updateVersionKey,
   type ClassifiedUpdateError,
@@ -72,7 +69,6 @@ export interface UpdaterSnapshot {
 
 interface PersistedUpdaterPrefs {
   autoDownload?: boolean;
-  betaChannel?: boolean;
   skippedKey?: string | null;
   lastCheckedAt?: number | null;
 }
@@ -94,10 +90,9 @@ const INITIAL_SNAPSHOT: UpdaterSnapshot = {
 export const updaterState = signal<UpdaterSnapshot>(INITIAL_SNAPSHOT);
 export const updaterPhase = computed<UpdaterPhase>(() => updaterState().phase);
 export const autoDownloadUpdates = signal<boolean>(true);
-export const betaChannelEnabled = signal<boolean>(defaultBetaChannel(updaterShellInfo().version));
+export const betaChannelEnabled = signal<boolean>(false);
 export const lastUpdateCheckedAt = signal<number | null>(null);
 export const skippedUpdateKey = signal<string | null>(null);
-let hasExplicitBetaPref = false;
 
 /**
  * Backward-compatible reactive view of the currently actionable update
@@ -151,7 +146,6 @@ let prefsHydration: Promise<void> | undefined;
 function persistPrefs(): void {
   const payload: PersistedUpdaterPrefs = {
     autoDownload: autoDownloadUpdates(),
-    ...(hasExplicitBetaPref ? { betaChannel: betaChannelEnabled() } : {}),
     skippedKey: skippedUpdateKey(),
     lastCheckedAt: lastUpdateCheckedAt(),
   };
@@ -174,10 +168,6 @@ async function readUpdaterPrefs(): Promise<void> {
     if (!parsed || typeof parsed !== "object") return;
     if (typeof parsed.autoDownload === "boolean") {
       autoDownloadUpdates.set(parsed.autoDownload);
-    }
-    if (typeof parsed.betaChannel === "boolean") {
-      hasExplicitBetaPref = true;
-      betaChannelEnabled.set(parsed.betaChannel);
     }
     if (typeof parsed.skippedKey === "string" || parsed.skippedKey === null) {
       skippedUpdateKey.set(parsed.skippedKey ?? null);
@@ -288,23 +278,12 @@ export async function checkForUpdatesNow(options?: { quiet?: boolean }): Promise
 
     try {
       const loc = resolvedUiLocale();
-      const channel = resolveUpdateChannel(betaChannelEnabled());
       const found = windows
         ? await resolveWindowsRelease(() => checkForUpdate({ locale: loc }), sipApi.windowsUpdateSafe)
         : await resolveAvailableUpdate({
-        checkApp: async () => {
-          try {
-            return await checkForUpdate({ locale: loc, ...(channel ? { channel } : {}) });
-          } catch (err) {
-            // If the Beta channel has not published a prerelease tag yet, degrade gracefully to stable.
-            if (channel && isNotFoundError(err)) {
-              return checkForUpdate({ locale: loc });
-            }
-            throw err;
-          }
-        },
-        checkPkg: () => checkForPackage({ locale: loc }),
-      });
+            checkApp: () => checkForUpdate({ locale: loc }),
+            checkPkg: () => checkForPackage({ locale: loc }),
+          });
 
       const checkedAt = Date.now();
       lastUpdateCheckedAt.set(checkedAt);
@@ -317,9 +296,7 @@ export async function checkForUpdatesNow(options?: { quiet?: boolean }): Promise
             ...INITIAL_SNAPSHOT,
             phase: "up_to_date",
             upToDateMessage: windows ? "当前已是最新正式版。" : shell.packages
-              ? channel
-                ? "当前已是最新版本（暂无新的 Beta 抢先体验版）。"
-                : "当前已是最新版本。"
+              ? "当前已是最新版本。"
               : "本地开发模式下请使用安装版检查更新。",
             userInitiated: true,
           });
@@ -622,20 +599,6 @@ export function setAutoDownloadUpdates(enabled: boolean): void {
   const cur = updaterState();
   if (cur.phase === "available" && cur.update && shouldAutoDownload(cur.update, enabled, skippedUpdateKey())) {
     void downloadActiveUpdate({ silent: true });
-  }
-}
-
-export function setBetaChannelEnabled(enabled: boolean): void {
-  hasExplicitBetaPref = true;
-  betaChannelEnabled.set(enabled);
-  persistPrefs();
-  notifySink(
-    enabled
-      ? "已切换至抢先体验（Beta）更新频道，正在检查更新…"
-      : "已切回正式版（Stable）更新频道",
-  );
-  if (enabled) {
-    void checkForUpdatesNow({ quiet: false });
   }
 }
 

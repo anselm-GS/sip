@@ -42,7 +42,9 @@ test-ci-draft.py: 拒绝接手有附件的候选。验证修改目标提交时�
 macos_cli.py: 核验签名后的宿主和启动器架构。通过软链接测试版本、错误码、独立书库、MCP 工具去重、连续请求与解码。
 macos_safari.py: 隔离构建 Safari 扩展。校验双架构、宿主、版本与网页清单。开启 SIP_SAFARI_CACHE=1 时按源码/图标/Xcode 版本指纹缓存未签名 .appex（正式发布不启用）。
 macos_sign.py: Apple Silicon 随包签入 NeuTTS 运行库。 新构建签名后运行原生 CLI 验收。缓存只验签。为 Sip 助理语音输入和跟读写入四语用途说明。先签 Safari 扩展和 CLI，再签主程序。复验音频输入权限仅归主程序。
-release-macos.sh: 核对 NSH CLI 与原生库的精确版本。为本机安装和发布选用同版 Cargo 与 LLVM。用 rustc 独立编译 CLI 启动器。release.sh 在签名后按架构并行公证与制镜。任一步失败即停止该架构并清理失败镜像。等待全部架构通过后移交文件。
+dmg-background.swift: 绘制 660×420 pt（@1x/@2x）温暖纸白与品牌橙拖拽安装背景，翻转坐标系防文字镜像。
+dmg-settings.py: dmgbuild 布局配置（ULFO/HFS+、Sip.app 与 Applications 坐标、禁用 hide_extensions 保护严格签名）。
+release-macos.sh: 核对 NSH CLI 与原生库的精确版本。为本机安装和发布选用同版 Cargo 与 LLVM。用 rustc 独立编译 CLI 启动器。封装 sip_prepare_macos_dmg_assets 与 sip_create_macos_dmg 制作拖拽引导 DMG。release.sh 在签名后按架构并行公证与制镜。任一步失败即停止该架构并清理失败镜像。等待全部架构通过后移交文件。
 release_api.py: 统一包名和只读查询。核对 AppImage 线上大小与校验原文。并发核对线上文件大小及清单、签名原文。
 desktop_release.py: 自动候选缺失原回执时禁止另行派发。统一三个平台的版本数据。本机与云端按同次 Linux 验收采集压缩包与独立 AppImage。本机以 GitHub 摘要复核原始 ZIP。按提交、版本和构建号派发并复用 CI 任务。Windows 检查时只临时下载。成功后复核任务次数和产物编号。仅将核验后的安装包与校验文件送入发布目录。
 release_transfer.py: 按主干、版本、草稿和摘要选择 Intel 镜像。预传按草稿编号写入。只按旧摘要移除自有附件。云端复验并复制安装包、校验文件和镜像别名。本机先传镜像和大文件。按本地记录核对草稿和续传。仅本机公开。
