@@ -272,6 +272,9 @@ export function HnReaderPane(props: HnReaderPaneProps) {
   const hasOpComment = computed(() =>
     Boolean(discussion()?.comments.some((c) => c.isOp))
   );
+  const totalComments = computed(
+    () => discussion()?.comments.length ?? props.meta().hn?.commentsCount ?? props.meta().replies ?? 0
+  );
   const heatUpMeta = computed(() => {
     const a = summaryArticle();
     if (!a) return null;
@@ -282,9 +285,6 @@ export function HnReaderPane(props: HnReaderPaneProps) {
     }
     return null;
   });
-  const totalComments = computed(
-    () => discussion()?.comments.length ?? props.meta().hn?.commentsCount ?? props.meta().replies ?? 0
-  );
   const bestList = computed(() => discussion()?.bestComments ?? []);
   const bestIdSet = computed(() => new Set(bestList().map((b) => b.id)));
   const commentLimit = signal(50);

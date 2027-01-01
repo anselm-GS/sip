@@ -318,6 +318,9 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
   const videoBuffering = signal(false);
   const embedStartSec = signal(0);
   const embedInitialRate = signal(1);
+  const embedReady = signal(false);
+  const embedError = signal<string | null>(null);
+  const embedReloadNonce = signal(0);
   const embedVideoId = computed(() => activeEpisodeDetail()?.episode.videoId ?? null);
   const embedServerBase = computed(() => bookServer()?.baseUrl ?? "");
   const embedUrl = computed(() => {
@@ -331,9 +334,6 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
     if (!vid) return "";
     return buildYoutubeEmbedHtml(vid, embedStartSec(), true, embedInitialRate());
   });
-  const embedReady = signal(false);
-  const embedError = signal<string | null>(null);
-  const embedReloadNonce = signal(0);
   const nativeAuthRequired = signal(false);
   const audioError = signal<string | null>(null);
   const nativeVideoError = signal<string | null>(null);

@@ -18,6 +18,7 @@ import {
   sipSettings,
 } from "../src/store/appStore";
 import { globalEpisode } from "../src/store/globalAudio";
+import { bookServer } from "../src/store/bookStore";
 import { getActiveVideoId } from "../src/store/videoPlayback";
 import { MediaWorkspace } from "../src/components/MediaWorkspace";
 import { SocialVideoPlayer } from "../src/components/SocialVideoPlayer";
@@ -169,6 +170,29 @@ function VideoPlaybackHarness() {
             }}
           >
             <Text>去发现</Text>
+          </View>
+          <View
+            testID="nav-luminary"
+            role="button"
+            onPress={() => {
+              void selectChannel({ mode: "luminary", personId: "elon-musk", label: "埃隆·马斯克" }).then(pollState);
+            }}
+          >
+            <Text>去人物</Text>
+          </View>
+          <View
+            testID="enable-book-server"
+            role="button"
+            onPress={() => {
+              bookServer.set({
+                baseUrl: "http://127.0.0.1:45678",
+                engineUrl: "http://127.0.0.1:45678/engine",
+                token: "test-token",
+              });
+              pollState();
+            }}
+          >
+            <Text>启用书服务</Text>
           </View>
           <View
             testID="open-ep-2"

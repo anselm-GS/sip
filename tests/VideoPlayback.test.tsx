@@ -187,3 +187,23 @@ test("MediaWorkspace stops video across media channels without GlobalMiniPlayer 
   expect(app.texts().includes("ACTIVE_VIDEO:none")).toBe(true);
   expect(app.texts().includes("GLOBAL_AUDIO:none")).toBe(true);
 });
+
+test("MediaWorkspace remounts cleanly with active YouTube episode and bookServer ready", async () => {
+  using app = await open("./VideoPlayback.tsx", { platform: "macos", locale: "zh-CN" });
+  await app.setViewport(1280, 820);
+  await app.press("id:enable-book-server");
+  await app.press("id:nav-show-a");
+  await app.waitFor("text:ACTIVE_EP:ep-1");
+  await app.waitFor("id:video-surface");
+
+  // Unmount MediaWorkspace by switching to a luminary profile while ep-1 (videoId: "vid-1") stays active
+  await app.press("id:nav-luminary");
+  await app.waitFor("text:CH_MODE:luminary");
+  expect(app.shows("id:video-surface")).toBe(false);
+
+  // Remount MediaWorkspace: eager embedUrl computed must not hit embedReloadNonce TDZ
+  await app.press("id:nav-show-a");
+  await app.waitFor("text:CH_MODE:media");
+  await app.waitFor("id:video-surface");
+  expect(app.texts().some((t) => t.includes("is not initialized"))).toBe(false);
+});
