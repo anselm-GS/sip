@@ -457,7 +457,7 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
         : []),
       { type: "separator" },
       {
-        label: "取消订阅…", symbol: "trash",
+        label: "取消订阅…", symbol: "trash", destructive: true,
         onSelect: () => {
           if (r.kind === "obsidian" && r.rawObsidian) showFolderDialog(r.rawObsidian, true);
           else {

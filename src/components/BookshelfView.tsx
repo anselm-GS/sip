@@ -351,6 +351,8 @@ function ShelfContent(props: { onDiscover: () => void; register: (f: ShelfFinder
       { type: "separator" },
       {
         label: "从书架移除…",
+        symbol: "trash",
+        destructive: true,
         onSelect: () => {
           deleteFileToo.set(false);
           confirmDeleteBook.set(book);

@@ -77,7 +77,7 @@ import {
   updateSipTypography,
 } from "../store/appStore";
 import { requestSubscriptionRemoval } from "./SubscriptionRemoveDialog";
-import { followedLuminaries, openLuminaryProfile, toggleFollowLuminary } from "../store/luminaries";
+import { followedLuminaries, openLuminaryProfile, refreshLuminaryItems, toggleFollowLuminary } from "../store/luminaries";
 import { LuminaryAvatar } from "./LuminaryModals";
 import {
   isSidebarKeyHidden,
@@ -1264,12 +1264,6 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
     void Menu.popup(
       [
         {
-          label: isPinned ? "取消置顶" : "星标置顶",
-          symbol: isPinned ? "star.slash" : "star",
-          onSelect: () => void toggleSidebarPin(pinKey, divName),
-        },
-        { type: "separator" },
-        {
           label: `立即刷新「${divName}」`,
           symbol: "arrow.clockwise",
           onSelect: () => {
@@ -1288,6 +1282,21 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
               .catch((err) => notify(`同步失败：${String(err)}`, "error"));
           },
         },
+        {
+          label: "全部标为已读",
+          symbol: "checkmark.circle",
+          onSelect: () => {
+            const ids = orderedQiaomuByDivider(divName).map((m) => m.id);
+            if (ids.length > 0) void batchMarkSourcesRead(ids);
+            else notify(`「${divName}」暂无已订阅源`);
+          },
+        },
+        {
+          label: isPinned ? "取消置顶" : "星标置顶",
+          symbol: isPinned ? "star.slash" : "star",
+          onSelect: () => void toggleSidebarPin(pinKey, divName),
+        },
+        { type: "separator" },
         {
           label: `管理「${divName}」精选源…`,
           symbol: "slider.horizontal.3",
@@ -1722,12 +1731,20 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
                       void Menu.popup(
                         [
                           {
+                            label: t("luminaries.refresh"),
+                            symbol: "arrow.clockwise",
+                            onSelect: () => void refreshLuminaryItems(person().id),
+                          },
+                          {
                             label: t("luminaries.browseAll"),
+                            symbol: "person.2",
                             onSelect: () => openDiscoverPage("luminaries"),
                           },
                           { type: "separator" },
                           {
                             label: t("luminaries.unfollow"),
+                            symbol: "person.badge.minus",
+                            destructive: true,
                             onSelect: () => void toggleFollowLuminary(person().id),
                           },
                         ],
@@ -2262,6 +2279,36 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
             onContextMenu={(e) =>
               void Menu.popup(
                 [
+                  {
+                    label: "立即刷新",
+                    symbol: "arrow.clockwise",
+                    onSelect: () => {
+                      void sipApi
+                        .syncQiaomu({ limit: 80 })
+                        .then((res) => {
+                          if (res.sources.length > 0) qiaomuSources.set(res.sources);
+                          if (activeChannel().mode === "qiaomu") void loadCurrentStream(false);
+                          const added =
+                            typeof res.sync.added === "number" ? res.sync.added : res.sync.count;
+                          notify(
+                            added > 0
+                              ? `「乔木精选」新增 ${added} 篇新内容`
+                              : "「乔木精选」已是最新，暂无新内容"
+                          );
+                        })
+                        .catch((err) => notify(`同步失败：${String(err)}`, "error"));
+                    },
+                  },
+                  {
+                    label: "全部标为已读",
+                    symbol: "checkmark.circle",
+                    onSelect: () => {
+                      const ids = subscribedQiaomuSources().map((s) => s.id);
+                      if (ids.length > 0) void batchMarkSourcesRead(ids);
+                      else notify("「乔木精选」暂无已订阅源");
+                    },
+                  },
+                  { type: "separator" },
                   {
                     label: "浏览「乔木精选」全部内容",
                     symbol: "globe",

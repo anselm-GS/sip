@@ -165,6 +165,7 @@ export function SocialPlatformTab(props: {
       {
         label: "退出当前账号",
         symbol: "rectangle.portrait.and.arrow.right",
+        destructive: true,
         onSelect: () => void props.onLogout(),
       },
     ]);

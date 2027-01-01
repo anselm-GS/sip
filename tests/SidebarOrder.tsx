@@ -10,6 +10,7 @@ import { sipApi } from "../src/api/client";
 import { SipShell } from "../src/components/SipShell";
 import { activeChannel } from "../src/store/appStore";
 import type {
+  MediaEpisode,
   ObsidianSource,
   PersonalFeed,
   RssArticle,
@@ -22,6 +23,21 @@ let folders = ["AI 与技术", "独立博客"];
 let subscriptionOrder: Record<string, string[]> = {};
 let sources: ObsidianSource[] = [];
 let pickCounter = 0;
+let linkEpisodes: MediaEpisode[] = [
+  {
+    id: "link-ep-1",
+    showId: "single",
+    guid: "yt:demo-1",
+    title: "测试导入视频链接",
+    published: Math.floor(Date.now() / 1000) - 60,
+    origin: "link",
+    platform: "youtube",
+    link: "https://www.youtube.com/watch?v=demo1",
+    progress: 0,
+    hasTranscript: false,
+    deep: false,
+  },
+];
 
 let sipState: SipSettings = {
   rssOrigin: "https://rss.qiaomu.ai",
@@ -152,6 +168,23 @@ sipApi.fetchHnStories = async (opts) => ({
 });
 
 sipApi.markAllRead = async () => ({ count: 0 });
+sipApi.syncQiaomu = async () => ({
+  sync: { count: 0, added: 0, hasMore: false, nextCursor: null },
+  sources: [],
+});
+sipApi.batchMarkSourcesRead = async () => ({ count: 0, personalFeeds: feeds });
+sipApi.listEpisodes = async (_showId, _limit, _offset, collection) => ({
+  episodes: collection === "link" || collection === "imported" ? [...linkEpisodes] : [],
+  hasMore: false,
+});
+sipApi.deleteMediaEpisode = async (id) => {
+  linkEpisodes = linkEpisodes.filter((e) => e.id !== id);
+  return {
+    deleted: true,
+    removedFile: false,
+    collections: { linkCount: linkEpisodes.length, localCount: 0 },
+  };
+};
 
 sipApi.saveSubscriptionOrder = async (payload) => {
   if ("orders" in payload) {

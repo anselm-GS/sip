@@ -308,6 +308,7 @@ export function SocialXTab(props: {
       {
         label: "退出当前账号",
         symbol: "rectangle.portrait.and.arrow.right",
+        destructive: true,
         onSelect: () => void props.onLogout().then(() => refreshXStatus(false)),
       },
     ]);

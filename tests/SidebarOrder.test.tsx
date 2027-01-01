@@ -423,3 +423,92 @@ test("Hacker News 速读右键菜单与普通订阅保持一致，支持确认�
   await app.waitFor("id:sidebar-hn-entry");
   expect(app.shows("id:sidebar-pinned-hn")).toBe(false);
 });
+
+test("乔木精选、本地文件夹芯片与音视频链接删除均保持一致的右键与确认交互", async () => {
+  using app = await open("./SidebarOrder.tsx", { platform: "macos", locale: "zh-CN" });
+  await app.setViewport(1180, 820);
+
+  // 1. 乔木精选合集与子栏目右键包含刷新与全部标为已读
+  await app.waitFor("id:sidebar-qiaomu-collection");
+  await app.rightClick("id:sidebar-qiaomu-collection");
+  await app.wait(120);
+  const qmLabels = (app.menu() ?? []).map((e) => e.label);
+  expect(qmLabels).toEqual([
+    "立即刷新",
+    "全部标为已读",
+    "浏览「乔木精选」全部内容",
+    "批量管理「乔木精选」订阅…",
+    "从侧栏隐藏",
+    "编辑侧栏…",
+  ]);
+  await app.closeMenu();
+
+  await app.press("id:sidebar-qiaomu-collection");
+  await app.waitFor("id:sidebar-qiaomu-div-微信公众号");
+  await app.rightClick("id:sidebar-qiaomu-div-微信公众号");
+  await app.wait(120);
+  const divLabels = (app.menu() ?? []).map((e) => e.label);
+  expect(divLabels).toEqual([
+    "立即刷新「微信公众号」",
+    "全部标为已读",
+    "星标置顶",
+    "管理「微信公众号」精选源…",
+  ]);
+  await app.closeMenu();
+
+  // 2. 添加两个本地文件夹后，剪藏与导入 › 文章 芯片支持置顶切换、标已读与确认退订
+  await app.press("id:sidebar-add-btn");
+  await app.wait(100);
+  await app.chooseMenuItem("添加本地 / Obsidian 文件夹…");
+  await app.waitFor("id:folder-suggestion-0");
+  await app.press("id:folder-suggestion-0");
+  await app.waitFor("id:folder-confirm");
+  await app.press("id:folder-confirm");
+  await app.waitFor("id:clips-hub-tabs");
+
+  await app.press("id:sidebar-add-btn");
+  await app.wait(100);
+  await app.chooseMenuItem("添加本地 / Obsidian 文件夹…");
+  await app.waitFor("id:folder-suggestion-0");
+  await app.press("id:folder-suggestion-0");
+  await app.waitFor("id:folder-confirm");
+  await app.press("id:folder-confirm");
+  await app.waitFor("id:clips-folder-filters");
+
+  await app.press("id:sidebar-clips-btn");
+  await app.waitFor("id:clips-tab-articles");
+  await app.press("id:clips-tab-articles");
+  await app.waitFor("id:clips-folder-0");
+
+  await app.rightClick("id:clips-folder-0");
+  await app.wait(120);
+  expect((app.menu() ?? []).map((e) => e.label)).toEqual([
+    "重新扫描文件夹",
+    "全部标为已读",
+    "星标置顶到侧栏",
+    "编辑文件夹…",
+    "取消订阅",
+  ]);
+  await app.chooseMenuItem("星标置顶到侧栏");
+  await app.wait(150);
+
+  await app.rightClick("id:clips-folder-0");
+  await app.wait(120);
+  expect((app.menu() ?? []).map((e) => e.label)).toContain("取消置顶");
+  await app.chooseMenuItem("取消订阅");
+  await app.waitFor("id:folder-confirm");
+  await app.press("id:folder-cancel");
+  await app.waitUntil(() => !app.shows("id:folder-confirm"), { timeout: 3000 });
+
+  // 3. 在线单条音视频链接右键移除需经过二次确认弹窗
+  await app.press("id:clips-tab-media");
+  await app.waitFor("id:stream-episode-link-ep-1");
+  await app.rightClick("id:stream-episode-link-ep-1");
+  await app.wait(120);
+  await app.chooseMenuItem("从音视频链接中移除…");
+  await app.waitFor("id:media-delete-dialog");
+  await app.waitFor("text:移除音视频链接");
+  await app.press("id:media-delete-confirm");
+  await app.waitUntil(() => !app.shows("id:media-delete-dialog"), { timeout: 3000 });
+  await app.waitUntil(() => !app.shows("id:stream-episode-link-ep-1"), { timeout: 3000 });
+});

@@ -869,16 +869,22 @@ export function LuminaryProfileView() {
 
   function openMoreMenu(d: LuminaryDetail, pos: { x: number; y: number }) {
     const items: MenuItem[] = [
-      { label: t("luminaries.refresh"), onSelect: () => void refreshLuminaryItems(d.id) },
-      { label: t("luminaries.addLink"), onSelect: () => addItemOpen.set(true) },
+      { label: t("luminaries.refresh"), symbol: "arrow.clockwise", onSelect: () => void refreshLuminaryItems(d.id) },
+      { label: t("luminaries.addLink"), symbol: "link.badge.plus", onSelect: () => addItemOpen.set(true) },
     ];
     if (d.origin === "custom") {
       items.push({
         label: isProfileSparse(d) ? t("luminaries.enrichBtn") : t("luminaries.reEnrichBtn"),
+        symbol: "arrow.triangle.2.circlepath",
         onSelect: () => void enrichCustomLuminary(d.id, { refreshItems: true }),
       });
       items.push({ type: "separator" });
-      items.push({ label: t("luminaries.deletePerson"), onSelect: () => deleteOpen.set(true) });
+      items.push({
+        label: t("luminaries.deletePerson"),
+        symbol: "trash",
+        destructive: true,
+        onSelect: () => deleteOpen.set(true),
+      });
     }
     void Menu.popup(items, pos);
   }

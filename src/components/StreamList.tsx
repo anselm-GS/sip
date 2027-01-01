@@ -38,6 +38,7 @@ import {
   listedUnreadIds,
   markCurrentAllRead,
   markShowAllWatched,
+  markSourceAllRead,
   batchSetEpisodesWatched,
   mediaCollections,
   mediaMonthCounts,
@@ -1366,16 +1367,10 @@ export function StreamList(props: { width?: number; sidebarInline?: boolean; hid
                         if (isSingle) {
                           groups.push([
                             {
-                              label: isLocal ? "移除本地音视频…" : "从音视频链接中移除",
+                              label: isLocal ? "移除本地音视频…" : "从音视频链接中移除…",
                               symbol: "trash",
                               destructive: true,
-                              onSelect: () => {
-                                if (isLocal) {
-                                  deleteTarget.set(item);
-                                } else {
-                                  void deleteMediaEpisodeById(item.id, false);
-                                }
-                              },
+                              onSelect: () => deleteTarget.set(item),
                             },
                           ]);
                         }
@@ -2275,20 +2270,37 @@ export function StreamList(props: { width?: number; sidebarInline?: boolean; hid
                     }
                     onContextMenu={(e) => {
                       const s = src();
+                      const pinKey = makeSubKey("obsidian", s.id);
+                      const isPinned = (sipSettings().sidebarPinnedKeys ?? []).includes(pinKey);
                       void Menu.popup(
                         [
                           {
-                            label: "星标置顶到侧栏",
-                            onSelect: () =>
-                              void toggleSidebarPin(makeSubKey("obsidian", s.id), s.name),
-                          },
-                          {
                             label: "重新扫描文件夹",
+                            symbol: "arrow.clockwise",
                             onSelect: () => void rescanObsidianSource(s.id),
                           },
                           {
+                            label: "全部标为已读",
+                            symbol: "checkmark.circle",
+                            onSelect: () => void markSourceAllRead("obsidian", s.id, s.name),
+                          },
+                          {
+                            label: isPinned ? "取消置顶" : "星标置顶到侧栏",
+                            symbol: isPinned ? "star.slash" : "star",
+                            onSelect: () => void toggleSidebarPin(pinKey, s.name),
+                          },
+                          { type: "separator" },
+                          {
                             label: "编辑文件夹…",
+                            symbol: "pencil",
                             onSelect: () => showFolderDialog(s),
+                          },
+                          { type: "separator" },
+                          {
+                            label: "取消订阅",
+                            symbol: "trash",
+                            destructive: true,
+                            onSelect: () => showFolderDialog(s, true),
                           },
                         ],
                         e.pagePosition

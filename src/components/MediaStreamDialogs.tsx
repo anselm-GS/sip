@@ -346,6 +346,11 @@ export interface MediaDeleteDialogProps {
 }
 
 export function MediaDeleteDialog(props: MediaDeleteDialogProps) {
+  const isLocal = () => {
+    const ep = props.target();
+    return Boolean(ep && (ep.origin === "local" || ep.guid.startsWith("local:")));
+  };
+
   function handleClose() {
     if (!props.busy()) props.target.set(null);
   }
@@ -353,8 +358,13 @@ export function MediaDeleteDialog(props: MediaDeleteDialogProps) {
   return (
     <SipDialog
       open={() => Boolean(props.target())}
-      title="移除本地音视频"
-      subtitle="仅引用模式永远不会删除你的原始文件"
+      testID="media-delete-dialog"
+      title={() => (isLocal() ? "移除本地音视频" : "移除音视频链接")}
+      subtitle={() =>
+        isLocal()
+          ? "仅引用模式永远不会删除你的原始文件"
+          : "移除后将从音视频链接列表中删除，需要时可重新粘贴链接导入"
+      }
       size="sm"
       closeDisabled={() => props.busy()}
       onClose={handleClose}
@@ -369,30 +379,47 @@ export function MediaDeleteDialog(props: MediaDeleteDialogProps) {
         />
       }
       footerRight={
-        <>
-          <SipButton
-            size="sm"
-            variant="secondary"
-            label="仅移除记录"
-            disabled={() => props.busy()}
-            onPress={() => props.onDelete(false)}
-          />
-          <SipButton
-            size="sm"
-            variant="danger"
-            icon={Trash2}
-            label="移除并删除副本"
-            loadingLabel="移除中…"
-            loading={() => props.busy()}
-            disabled={() => props.busy()}
-            onPress={() => props.onDelete(true)}
-          />
-        </>
+        <If
+          when={isLocal()}
+          else={
+            <SipButton
+              testID="media-delete-confirm"
+              size="sm"
+              variant="danger"
+              icon={Trash2}
+              label="确认移除"
+              loadingLabel="移除中…"
+              loading={() => props.busy()}
+              disabled={() => props.busy()}
+              onPress={() => props.onDelete(false)}
+            />
+          }
+        >
+          <>
+            <SipButton
+              size="sm"
+              variant="secondary"
+              label="仅移除记录"
+              disabled={() => props.busy()}
+              onPress={() => props.onDelete(false)}
+            />
+            <SipButton
+              size="sm"
+              variant="danger"
+              icon={Trash2}
+              label="移除并删除副本"
+              loadingLabel="移除中…"
+              loading={() => props.busy()}
+              disabled={() => props.busy()}
+              onPress={() => props.onDelete(true)}
+            />
+          </>
+        </If>
       }
     >
       <View class="rounded-xl border border-border bg-card px-3.5 py-3 gap-1">
         <Text class="text-[11px] font-medium text-muted-foreground">
-          即将移除的本地单集
+          {isLocal() ? "即将移除的本地单集" : "即将移除的音视频链接"}
         </Text>
         <Text class="text-[13px] font-medium text-foreground line-clamp-2">
           {props.target()?.title ?? ""}

@@ -8,7 +8,8 @@ import { effect, Image, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { sipApi } from "../api/client";
-import { deleteMediaShowById, mediaShows, notify, openEpisodeFromCommand } from "../store/appStore";
+import { mediaShows, notify, openEpisodeFromCommand } from "../store/appStore";
+import { requestSubscriptionRemoval } from "./SubscriptionRemoveDialog";
 import { bilibiliAuth, openBilibiliLogin, refreshBilibiliAuthStatus } from "./BilibiliLoginDialog";
 import { Download, Ellipsis, Ico, Play, Plus, RefreshCw, Search, Trash2, Tv } from "./Icons";
 import { PlatformIcon } from "./PlatformIcon";
@@ -49,7 +50,6 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
   const adding = signal(false);
   const signingOut = signal(false);
   const refreshingId = signal<string | null>(null);
-  const deletingId = signal<string | null>(null);
 
   // Import modal state
   const importOpen = signal(false);
@@ -144,6 +144,7 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
       {
         label: "退出当前账号",
         symbol: "rectangle.portrait.and.arrow.right",
+        destructive: true,
         onSelect: () => void handleSignOut(),
       },
     ]);
@@ -184,19 +185,6 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
       notify(`更新失败：${String(e)}`, "error");
     } finally {
       refreshingId.set(null);
-    }
-  }
-
-  async function handleDeleteShow(showId: string, title: string) {
-    if (deletingId() === showId) return;
-    deletingId.set(showId);
-    try {
-      await deleteMediaShowById(showId);
-      notify(`已取消订阅「${title}」`);
-    } catch (e) {
-      notify(`退订失败：${String(e)}`, "error");
-    } finally {
-      deletingId.set(null);
     }
   }
 
@@ -532,9 +520,13 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
                       variant="secondary"
                       icon={Trash2}
                       label="退订"
-                      loadingLabel="退订中…"
-                      loading={() => deletingId() === show().id}
-                      onPress={() => void handleDeleteShow(show().id, show().title)}
+                      onPress={() =>
+                        requestSubscriptionRemoval({
+                          kind: "show",
+                          id: show().id,
+                          title: show().title,
+                        })
+                      }
                     />
                   </View>
                 </View>

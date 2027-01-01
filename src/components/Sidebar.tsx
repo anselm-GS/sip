@@ -16,6 +16,8 @@ import {
   openLearningAssistant,
 } from "../store/assistant";
 import { resolveAssistantAvatarSource } from "../utils/assistantPersonas";
+import { sipApi } from "../api/client";
+import { desktopFiles } from "../utils/desktopFiles";
 import {
   activeChannel,
   activeColorMode,
@@ -29,6 +31,7 @@ import {
   hideSidebarModule,
   highlights,
   importLocalMediaViaPicker,
+  markSourceAllRead,
   mediaCollections,
   notify,
   obsidianSources,
@@ -38,6 +41,7 @@ import {
   openSavedHub,
   savedTotal,
   openSettingsPage,
+  refreshSingleSource,
   resetSidebarModules,
   rssPersonalFeeds,
   selectChannel,
@@ -651,8 +655,8 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
             if (sidebarEditMode()) return;
             void Menu.popup(
               [
-                { label: "编辑侧栏…", onSelect: enterSidebarEditMode },
-                { label: "恢复默认侧栏", onSelect: () => void resetSidebarModules() },
+                { label: "编辑侧栏…", symbol: "sidebar.left", onSelect: enterSidebarEditMode },
+                { label: "恢复默认侧栏", symbol: "arrow.counterclockwise", onSelect: () => void resetSidebarModules() },
               ],
               e.pagePosition
             );
@@ -858,14 +862,15 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                         [
                           {
                             label: t("assistant.switchPersona"),
+                            symbol: "person.2",
                             onSelect: () => {
                               void openLearningAssistant();
                               assistantPersonaModalOpen.set(true);
                             },
                           },
                           { type: "separator" },
-                          { label: "从侧栏隐藏", onSelect: () => void hideSidebarModule("assistant") },
-                          { label: "编辑侧栏…", onSelect: enterSidebarEditMode },
+                          { label: "从侧栏隐藏", symbol: "eye.slash", onSelect: () => void hideSidebarModule("assistant") },
+                          { label: "编辑侧栏…", symbol: "sidebar.left", onSelect: enterSidebarEditMode },
                         ],
                         e.pagePosition
                       )
@@ -915,8 +920,8 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                     onContextMenu={(e) =>
                       void Menu.popup(
                         [
-                          { label: "从侧栏隐藏", onSelect: () => void hideSidebarModule("forYou") },
-                          { label: "编辑侧栏…", onSelect: enterSidebarEditMode },
+                          { label: "从侧栏隐藏", symbol: "eye.slash", onSelect: () => void hideSidebarModule("forYou") },
+                          { label: "编辑侧栏…", symbol: "sidebar.left", onSelect: enterSidebarEditMode },
                         ],
                         e.pagePosition
                       )
@@ -936,11 +941,12 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                         [
                           {
                             label: "管理订阅与分组…",
+                            symbol: "slider.horizontal.3",
                             onSelect: () => openSubscriptionManager({ tab: "subscriptions", kind: "all" }),
                           },
                           { type: "separator" },
-                          { label: "从侧栏隐藏", onSelect: () => void hideSidebarModule("allSubs") },
-                          { label: "编辑侧栏…", onSelect: enterSidebarEditMode },
+                          { label: "从侧栏隐藏", symbol: "eye.slash", onSelect: () => void hideSidebarModule("allSubs") },
+                          { label: "编辑侧栏…", symbol: "sidebar.left", onSelect: enterSidebarEditMode },
                         ],
                         e.pagePosition
                       )
@@ -957,8 +963,8 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                     onContextMenu={(e) =>
                       void Menu.popup(
                         [
-                          { label: "从侧栏隐藏", onSelect: () => void hideSidebarModule("discover") },
-                          { label: "编辑侧栏…", onSelect: enterSidebarEditMode },
+                          { label: "从侧栏隐藏", symbol: "eye.slash", onSelect: () => void hideSidebarModule("discover") },
+                          { label: "编辑侧栏…", symbol: "sidebar.left", onSelect: enterSidebarEditMode },
                         ],
                         e.pagePosition
                       )
@@ -975,8 +981,8 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                     onContextMenu={(e) =>
                       void Menu.popup(
                         [
-                          { label: "从侧栏隐藏", onSelect: () => void hideSidebarModule("history") },
-                          { label: "编辑侧栏…", onSelect: enterSidebarEditMode },
+                          { label: "从侧栏隐藏", symbol: "eye.slash", onSelect: () => void hideSidebarModule("history") },
+                          { label: "编辑侧栏…", symbol: "sidebar.left", onSelect: enterSidebarEditMode },
                         ],
                         e.pagePosition
                       )
@@ -1057,18 +1063,19 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                         }}
                         onContextMenu={(e) => {
                           const items: MenuItem[] = [
-                            { label: t("nav.importLocalBooks"), onSelect: () => void importBooksViaPicker() },
-                            { label: t("nav.addFromCalibre"), onSelect: () => calibreModalOpen.set(true) },
-                            { label: t("nav.discoverBooks"), onSelect: () => openDiscoverPage("books") },
+                            { label: t("nav.importLocalBooks"), symbol: "plus.circle", onSelect: () => void importBooksViaPicker() },
+                            { label: t("nav.addFromCalibre"), symbol: "books.vertical", onSelect: () => calibreModalOpen.set(true) },
+                            { label: t("nav.discoverBooks"), symbol: "compass", onSelect: () => openDiscoverPage("books") },
                             { type: "separator" },
                             {
                               label: booksTreeOpen() ? t("nav.collapseReadingList") : t("nav.expandReadingList"),
+                              symbol: booksTreeOpen() ? "chevron.up" : "chevron.down",
                               onSelect: () => booksTreeOpen.update((v) => !v),
                             },
-                            { label: t("nav.restoreStarterBooks"), onSelect: () => void restoreStarterLibrary() },
+                            { label: t("nav.restoreStarterBooks"), symbol: "arrow.counterclockwise", onSelect: () => void restoreStarterLibrary() },
                             { type: "separator" },
-                            { label: "从侧栏隐藏", onSelect: () => void hideSidebarModule("bookshelf") },
-                            { label: "编辑侧栏…", onSelect: enterSidebarEditMode },
+                            { label: "从侧栏隐藏", symbol: "eye.slash", onSelect: () => void hideSidebarModule("bookshelf") },
+                            { label: "编辑侧栏…", symbol: "sidebar.left", onSelect: enterSidebarEditMode },
                           ];
                           void Menu.popup(items, e.pagePosition);
                         }}
@@ -1081,6 +1088,7 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                         <Each of={readingBooks().slice(0, 3)}>
                           {(bk) => (
                             <NavRow
+                              testID={`sidebar-reading-book-${bk().id}`}
                               label={bk().title}
                               kubai="book"
                               indent={1}
@@ -1088,6 +1096,34 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                               active={() => {
                                 const ch = activeChannel();
                                 return ch.mode === "book-reader" && ch.bookId === bk().id;
+                              }}
+                              onContextMenu={(e) => {
+                                const book = bk();
+                                void Menu.popup(
+                                  [
+                                    {
+                                      label: "继续阅读",
+                                      symbol: "book.open",
+                                      onSelect: () => void openBookReader(book.id),
+                                    },
+                                    {
+                                      label: "在书架中查看",
+                                      symbol: "books.vertical",
+                                      onSelect: () => openBookshelf("all"),
+                                    },
+                                    ...(book.filePath
+                                      ? [
+                                          { type: "separator" as const },
+                                          {
+                                            label: `${desktopFiles.reveal}原件`,
+                                            symbol: "folder",
+                                            onSelect: () => void sipApi.openSystemPath(book.filePath!),
+                                          },
+                                        ]
+                                      : []),
+                                  ],
+                                  e.pagePosition,
+                                );
                               }}
                               onPress={() => void openBookReader(bk().id)}
                             />
@@ -1107,32 +1143,38 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                         const items: MenuItem[] = [
                           {
                             label: "全部",
+                            symbol: "tray",
                             onSelect: () => void openClipsHub({ kind: "all" }),
                           },
                           {
                             label: "文章",
+                            symbol: "doc.text",
                             onSelect: () => void openClipsHub({ kind: "articles" }),
                           },
                           {
                             label: "音视频",
+                            symbol: "play.rectangle",
                             onSelect: () => void openClipsHub({ kind: "media" }),
                           },
                           { type: "separator" },
                           {
                             label: "添加本地 / Obsidian 文件夹…",
+                            symbol: "folder.badge.plus",
                             onSelect: () => showFolderDialog(),
                           },
                           {
                             label: "粘贴视频 / 播客链接导入…",
+                            symbol: "link.badge.plus",
                             onSelect: () => openDiscoverPage("media"),
                           },
                           {
                             label: "导入本地音视频…",
+                            symbol: "waveform",
                             onSelect: () => void importLocalMediaViaPicker("managed"),
                           },
                           { type: "separator" },
-                          { label: "从侧栏隐藏", onSelect: () => void hideSidebarModule("clips") },
-                          { label: "编辑侧栏…", onSelect: enterSidebarEditMode },
+                          { label: "从侧栏隐藏", symbol: "eye.slash", onSelect: () => void hideSidebarModule("clips") },
+                          { label: "编辑侧栏…", symbol: "sidebar.left", onSelect: enterSidebarEditMode },
                         ];
                         void Menu.popup(items, e.pagePosition);
                       }}
@@ -1152,24 +1194,28 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                         const items: (MenuItem | false)[] = [
                           {
                             label: t("nav.savedArticles"),
+                            symbol: "doc.text",
                             onSelect: () => void openSavedHub("bookmarks"),
                           },
                           {
                             label: t("nav.savedMedia"),
+                            symbol: "play.rectangle",
                             onSelect: () => void openSavedHub("media"),
                           },
                           sipSettings().showXBookmarks !== false && {
                             label: t("nav.xBookmarks"),
+                            symbol: "bookmark",
                             onSelect: () => void selectChannel({ mode: "x_bookmarks", label: t("nav.xBookmarks") }),
                           },
                           { type: "separator" },
                           {
                             label: t("nav.xBookmarksSyncSettings"),
+                            symbol: "gearshape",
                             onSelect: () => openSettingsPage("x_bookmarks"),
                           },
                           { type: "separator" },
-                          { label: "从侧栏隐藏", onSelect: () => void hideSidebarModule("saved") },
-                          { label: "编辑侧栏…", onSelect: enterSidebarEditMode },
+                          { label: "从侧栏隐藏", symbol: "eye.slash", onSelect: () => void hideSidebarModule("saved") },
+                          { label: "编辑侧栏…", symbol: "sidebar.left", onSelect: enterSidebarEditMode },
                         ];
                         void Menu.popup(items, e.pagePosition);
                       }}
@@ -1198,19 +1244,22 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                         const items: (MenuItem | false)[] = [
                           sipSettings().showHighlights && {
                             label: t("nav.highlights"),
+                            symbol: "highlighter",
                             onSelect: () => void openKnowledgeHub("highlights"),
                           },
                           sipSettings().showVocab && {
                             label: t("nav.vocab"),
+                            symbol: "character.book.closed",
                             onSelect: () => void openKnowledgeHub("vocab"),
                           },
                           sipSettings().showStats !== false && {
                             label: t("nav.stats"),
+                            symbol: "chart.bar",
                             onSelect: () => void openKnowledgeHub("stats"),
                           },
                           { type: "separator" },
-                          { label: "从侧栏隐藏", onSelect: () => void hideSidebarModule("knowledge") },
-                          { label: "编辑侧栏…", onSelect: enterSidebarEditMode },
+                          { label: "从侧栏隐藏", symbol: "eye.slash", onSelect: () => void hideSidebarModule("knowledge") },
+                          { label: "编辑侧栏…", symbol: "sidebar.left", onSelect: enterSidebarEditMode },
                         ];
                         void Menu.popup(items, e.pagePosition);
                       }}
@@ -1226,8 +1275,8 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                       onContextMenu={(e) =>
                         void Menu.popup(
                           [
-                            { label: "从侧栏隐藏", onSelect: () => void hideSidebarModule("walk") },
-                            { label: "编辑侧栏…", onSelect: enterSidebarEditMode },
+                            { label: "从侧栏隐藏", symbol: "eye.slash", onSelect: () => void hideSidebarModule("walk") },
+                            { label: "编辑侧栏…", symbol: "sidebar.left", onSelect: enterSidebarEditMode },
                           ],
                           e.pagePosition
                         )
@@ -1264,15 +1313,18 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                         [
                           {
                             label: t("plugins.tabs.browse"),
+                            symbol: "square.grid.2x2",
                             onSelect: () => openPluginMarketplace("browse"),
                           },
                           {
                             label: t("plugins.tabs.installed"),
+                            symbol: "checkmark.circle",
                             onSelect: () => openPluginMarketplace("installed"),
                           },
                           { type: "separator" },
                           {
                             label: t("plugins.openSettings"),
+                            symbol: "gearshape",
                             onSelect: () => openSettingsPage("plugins"),
                           },
                         ],
@@ -1325,10 +1377,12 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                             ? [
                                 {
                                   label: t("plugins.sidebar.renameAndConfig"),
+                                  symbol: "slider.horizontal.3",
                                   onSelect: () => openPluginSettings(first),
                                 },
                                 {
                                   label: t("plugins.sidebar.hideFromSidebar"),
+                                  symbol: "eye.slash",
                                   onSelect: () =>
                                     void updatePluginSidebarPrefs(first, { visible: false }).then(() =>
                                       notify(
@@ -1343,6 +1397,7 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                             : []),
                           {
                             label: t("plugins.title"),
+                            symbol: "puzzlepiece.extension",
                             onSelect: () => openPluginMarketplace("installed"),
                           },
                         ],
@@ -1368,10 +1423,12 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                             [
                               {
                                 label: t("plugins.sidebar.renameAndConfig"),
+                                symbol: "slider.horizontal.3",
                                 onSelect: () => openPluginSettings(plugin()),
                               },
                               {
                                 label: t("plugins.sidebar.hideFromSidebar"),
+                                symbol: "eye.slash",
                                 onSelect: () =>
                                   void updatePluginSidebarPrefs(plugin(), { visible: false }).then(() =>
                                     notify(
@@ -1384,6 +1441,7 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                               { type: "separator" },
                               {
                                 label: t("plugins.title"),
+                                symbol: "puzzlepiece.extension",
                                 onSelect: () => openPluginMarketplace("installed"),
                               },
                             ],
@@ -1409,20 +1467,35 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                             ch.feedId === `plugin-${plugin().manifest.id}`
                           );
                         }}
-                        onContextMenu={(e) =>
+                        onContextMenu={(e) => {
+                          const feedId = `plugin-${plugin().manifest.id}`;
+                          const label = pluginDisplayName(plugin());
                           void Menu.popup(
                             [
                               {
+                                label: "立即刷新",
+                                symbol: "arrow.clockwise",
+                                onSelect: () => void refreshSingleSource("rss", feedId, label),
+                              },
+                              {
+                                label: "全部标为已读",
+                                symbol: "checkmark.circle",
+                                onSelect: () => void markSourceAllRead("personal", feedId, label),
+                              },
+                              { type: "separator" },
+                              {
                                 label: t("plugins.sidebar.renameAndConfig"),
+                                symbol: "slider.horizontal.3",
                                 onSelect: () => openPluginSettings(plugin()),
                               },
                               {
                                 label: t("plugins.sidebar.hideFromSidebar"),
+                                symbol: "eye.slash",
                                 onSelect: () =>
                                   void updatePluginSidebarPrefs(plugin(), { visible: false }).then(() =>
                                     notify(
                                       t("plugins.sidebar.hiddenToast", {
-                                        name: pluginDisplayName(plugin()),
+                                        name: label,
                                       }),
                                     ),
                                   ),
@@ -1430,12 +1503,13 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                               { type: "separator" },
                               {
                                 label: t("plugins.title"),
+                                symbol: "puzzlepiece.extension",
                                 onSelect: () => openPluginMarketplace("installed"),
                               },
                             ],
                             e.pagePosition,
-                          )
-                        }
+                          );
+                        }}
                         onPress={() =>
                           void selectChannel({
                             mode: "personal",
@@ -1457,19 +1531,23 @@ export function Sidebar(props: { width?: number; onDismiss?: () => void; navigat
                       [
                         {
                           label: t("plugins.tabs.browse"),
+                          symbol: "square.grid.2x2",
                           onSelect: () => openPluginMarketplace("browse"),
                         },
                         {
                           label: t("plugins.tabs.installed"),
+                          symbol: "checkmark.circle",
                           onSelect: () => openPluginMarketplace("installed"),
                         },
                         {
                           label: t("plugins.tabs.build"),
+                          symbol: "hammer",
                           onSelect: () => openPluginMarketplace("build"),
                         },
                         { type: "separator" },
                         {
                           label: t("plugins.openSettings"),
+                          symbol: "gearshape",
                           onSelect: () => openSettingsPage("plugins"),
                         },
                       ],
