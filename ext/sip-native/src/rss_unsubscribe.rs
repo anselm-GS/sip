@@ -180,4 +180,55 @@ mod tests {
         assert!(db.list_sync_tombstones("feed_url").is_empty());
         Ok(())
     }
+
+    #[test]
+    fn unsubscribe_hn_quick_topic_prunes_cache_and_restores_on_clear_tombstone() -> Result<()> {
+        let mut db = RssDb::open(Path::new(":memory:"))?;
+        let sid = "hn-topic:frontpage";
+        db.upsert_articles(&[
+            RssArticle {
+                id: "hn-bm".into(),
+                source_id: sid.into(),
+                origin: "social".into(),
+                title: "Bookmarked HN".into(),
+                content_html: Some("<p>saved</p>".into()),
+                ..Default::default()
+            },
+            RssArticle {
+                id: "hn-cache".into(),
+                source_id: sid.into(),
+                origin: "social".into(),
+                title: "Cached HN".into(),
+                content_html: Some("<p>cache</p>".into()),
+                ..Default::default()
+            },
+        ])?;
+        db.set_bookmark("hn-bm", true)?;
+
+        db.delete_personal_feed(sid)?;
+        assert!(db.get_article("hn-cache")?.is_none());
+        assert!(db.get_article("hn-bm")?.is_some());
+        assert!(
+            db.list_articles(Some("all"), None, None, None, false, false, None, 20)?
+                .is_empty()
+        );
+        assert_eq!(
+            db.list_articles(None, None, None, None, true, false, None, 20)?
+                .len(),
+            1
+        );
+
+        db.clear_sync_tombstone("feed", sid)?;
+        db.upsert_articles(&[RssArticle {
+            id: "hn-new".into(),
+            source_id: sid.into(),
+            origin: "social".into(),
+            title: "Fresh HN".into(),
+            content_html: Some("<p>fresh</p>".into()),
+            ..Default::default()
+        }])?;
+        let all = db.list_articles(Some("all"), None, None, None, false, false, None, 20)?;
+        assert!(all.iter().any(|a| a.id == "hn-new"));
+        Ok(())
+    }
 }

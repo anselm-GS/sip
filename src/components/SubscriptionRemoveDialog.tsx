@@ -1,16 +1,24 @@
 /**
- * [INPUT]: 侧栏与发现页传入订阅类型、ID 和名称。appStore 执行单条退订。
+ * [INPUT]: 侧栏与发现页传入订阅类型、ID 和名称。appStore 执行单条退订（含内置 Hacker News 速读）。
  * [OUTPUT]: requestSubscriptionRemoval 请求确认。SubscriptionRemoveDialog 展示清理范围与失败重试。
  * [POS]: SipShell 只挂载一个确认框。批量整理与本地文件夹各自保留专用确认。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { signal, Text, View } from "nsh";
-import { deleteMediaShowById, deletePersonalFeedById, mediaShows, personalFeeds } from "../store/appStore";
+import {
+  deleteMediaShowById,
+  deletePersonalFeedById,
+  mediaShows,
+  personalFeeds,
+  sipSettings,
+  unsubscribeHnQuickSource,
+} from "../store/appStore";
 import { t } from "../utils/i18n";
+import { isSidebarModuleVisible } from "../utils/sidebarVisibility";
 import { SipButton } from "./SipButton";
 import { SipDialog } from "./SipDialog";
 
-type Removal = { kind: "feed" | "show"; id: string; title: string };
+type Removal = { kind: "feed" | "show" | "hn"; id: string; title: string };
 
 const target = signal<Removal | null>(null);
 const busy = signal(false);
@@ -30,6 +38,19 @@ export function SubscriptionRemoveDialog() {
   async function remove() {
     const item = target();
     if (!item || busy()) return;
+    if (item.kind === "hn") {
+      if (!isSidebarModuleVisible(sipSettings(), "hn")) return close();
+      busy.set(true);
+      failed.set(false);
+      try {
+        const removed = await unsubscribeHnQuickSource();
+        if (removed) target.set(null);
+        else failed.set(true);
+      } finally {
+        busy.set(false);
+      }
+      return;
+    }
     const show = item.kind === "show";
     const list = show ? mediaShows() : personalFeeds();
     if (!list.some(source => source.id === item.id)) return close();

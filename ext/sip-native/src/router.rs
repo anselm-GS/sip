@@ -4065,6 +4065,7 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 .block_on(hn::fetch_hn_topic_stories(&state, &feed_id, topic))?;
             let hydrated: Vec<crate::rss_db::RssArticle> = {
                 let mut db = state.rss_db.lock();
+                let _ = db.clear_sync_tombstone("feed", &feed_id);
                 let _ = db.upsert_articles(&articles);
                 articles
                     .drain(..)

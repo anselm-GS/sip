@@ -139,6 +139,20 @@ sipApi.updatePersonalFeed = async (id, title, group) => {
   return { personalFeeds: feeds, folders };
 };
 
+sipApi.deletePersonalFeed = async (id) => {
+  feeds = feeds.filter((f) => f.id !== id);
+  return { personalFeeds: feeds };
+};
+
+sipApi.fetchHnStories = async (opts) => ({
+  topic: String(opts.topic),
+  label: "Hacker News 热门",
+  sourceMode: "local",
+  articles: [],
+});
+
+sipApi.markAllRead = async () => ({ count: 0 });
+
 sipApi.saveSubscriptionOrder = async (payload) => {
   if ("orders" in payload) {
     subscriptionOrder = { ...payload.orders };

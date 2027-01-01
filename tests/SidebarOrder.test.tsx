@@ -373,3 +373,53 @@ test("resolveSidebarDrop 支持 2 级分组拖拽嵌套并严格拦截 3 级嵌�
     )
   ).toEqual({ action: "reorder-folder", targetFolder: "设计", position: "after" });
 });
+
+test("Hacker News 速读右键菜单与普通订阅保持一致，支持确认取消订阅并可重新开启", async () => {
+  using app = await open("./SidebarOrder.tsx", { platform: "macos", locale: "zh-CN" });
+  await app.setViewport(1180, 820);
+
+  await app.waitFor("id:sidebar-hn-entry");
+
+  await app.rightClick("id:sidebar-hn-entry");
+  await app.wait(120);
+  const hnMenu = app.menu();
+  expect(hnMenu).not.toBeNull();
+  const hnLabels = (hnMenu ?? []).map((e) => e.label);
+  const hnTopLevel = [...new Set(hnLabels.map((l) => l.split(" > ")[0]))];
+  expect(hnTopLevel).toEqual([
+    "立即刷新",
+    "全部标为已读",
+    "星标置顶",
+    "更多",
+    "从侧栏隐藏",
+    "取消订阅",
+  ]);
+  expect(hnLabels).toContain("更多 > 批量整理订阅…");
+  expect(hnLabels).toContain("更多 > 在浏览器打开主页");
+  expect(hnLabels).toContain("更多 > 复制源链接");
+  expect(hnLabels).toContain("更多 > 编辑侧栏…");
+
+  await app.chooseMenuItem("星标置顶");
+  await app.waitFor("id:sidebar-pinned-hn");
+
+  await app.press("id:sidebar-pinned-hn");
+  await app.rightClick("id:sidebar-pinned-hn");
+  await app.wait(120);
+  await app.chooseMenuItem("取消订阅");
+
+  await app.waitFor("id:subscription-remove-dialog");
+  await app.waitFor("text:Hacker News 速读");
+  await app.press("id:subscription-remove-confirm");
+
+  await app.waitUntil(() => !app.shows("id:subscription-remove-dialog"), { timeout: 3000 });
+  await app.waitUntil(() => !app.shows("id:sidebar-pinned-hn"), { timeout: 3000 });
+  expect(app.shows("id:sidebar-hn-entry")).toBe(false);
+
+  await app.press("id:sidebar-edit-btn");
+  await app.waitFor("id:sidebar-edit-hn");
+  await app.press("id:sidebar-edit-hn");
+  await app.press("id:sidebar-edit-done-btn");
+
+  await app.waitFor("id:sidebar-hn-entry");
+  expect(app.shows("id:sidebar-pinned-hn")).toBe(false);
+});

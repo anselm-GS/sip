@@ -1,6 +1,6 @@
 /**
  * [INPUT]: indexFolders 按分组关系建立子项索引。单条节目和信息源退订使用 SubscriptionRemoveDialog。List 借用侧栏滚动视口。appStore 提供订阅源、跨模态分组索引、星标置顶列表（sidebarPinnedKeys）、手动排序映射与侧栏排序/展开状态。sidebarOrder 提供纯排序、重排计算与拖拽命中解析。FeedGroups 与 SettingsObsidianPanel 提供弹窗与整理台直达。SipTooltip 提供自定义悬停提示。
- * [OUTPUT]: 订阅列表按 28 pt 估算行高，选中行跟随主题色。订阅与编辑行按稳定订阅键复用。exports SidebarSubscriptions（极简 2 按钮顶栏：`+` 新增菜单含导入 OPML / 订阅列表与轻量新建分组、`···` 极简视图/排序子菜单与导出 OPML + 侧栏直接拖入 .opml/.xml/.txt 导入 + 极简层级右键菜单：`移至分组`/`更多` 二级子菜单与原生 SF Symbols + 「全部订阅」跨形态入口 + 统一纯未读/未听角标语义 + 播客/视频「全部标为已听/已看」+ 任意源/精选栏目星标置顶一级区 + 可选自定义分组 + 「乔木精选」折叠合集 + 所有未分组多模态订阅源统一平铺与跨组拖拽；编辑侧栏时隐藏个人源）
+ * [OUTPUT]: Hacker News 速读右键菜单对齐普通订阅（刷新/全部已读/星标置顶/更多/隐藏/确认取消订阅）。订阅列表按 28 pt 估算行高，选中行跟随主题色。订阅与编辑行按稳定订阅键复用。exports SidebarSubscriptions（极简 2 按钮顶栏：`+` 新增菜单含导入 OPML / 订阅列表与轻量新建分组、`···` 极简视图/排序子菜单与导出 OPML + 侧栏直接拖入 .opml/.xml/.txt 导入 + 极简层级右键菜单：`移至分组`/`更多` 二级子菜单与原生 SF Symbols + 「全部订阅」跨形态入口 + 统一纯未读/未听角标语义 + 播客/视频「全部标为已听/已看」+ 任意源/精选栏目星标置顶一级区 + 可选自定义分组 + 「乔木精选」折叠合集 + 所有未分组多模态订阅源统一平铺与跨组拖拽；编辑侧栏时隐藏个人源）
  * [POS]: Sidebar 的「订阅」核心区块，按“主题与人”统一组织所有订阅源（形态筛选交由中间栏 StreamList），严格保持零左竖线与零悬停抖动
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -33,6 +33,8 @@ import {
   groupIndex,
   hideSidebarKey,
   hideSidebarModule,
+  HN_PIN_KEY,
+  HN_QUICK_FEED_ID,
   importLocalMediaViaPicker,
   importOpmlFromDrop,
   importOpmlViaPicker,
@@ -47,6 +49,7 @@ import {
   obsidianSources,
   openDiscoverPage,
   qiaomuSources,
+  refreshHnQuickSource,
   refreshMediaCollectionsCount,
   refreshSingleSource,
   renameFeedFolder,
@@ -131,7 +134,7 @@ import { SipTooltip } from "./SipTooltip";
 const QIAOMU_DIVIDERS = ["微信公众号", "播客", "Newsletter", "博客与资讯"] as const;
 const FLAT_BUCKET = "branch:flat";
 const PIN_QIAOMU_DIV_PREFIX = "qiaomu-div:";
-const PIN_HN_KEY = "hn:frontpage";
+const PIN_HN_KEY = HN_PIN_KEY;
 
 const SORT_LABELS: Record<SidebarSortMode, string> = {
   manual: "手动",
@@ -1566,12 +1569,55 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
         }
         onContextMenu={(e) => {
           const isPinned = pinnedSet().has(PIN_HN_KEY);
+          const hnHomeUrl = "https://news.ycombinator.com/";
           void Menu.popup(
             [
+              {
+                label: "立即刷新",
+                symbol: "arrow.clockwise",
+                onSelect: () => void refreshHnQuickSource(),
+              },
+              {
+                label: "全部标为已读",
+                symbol: "checkmark.circle",
+                onSelect: () =>
+                  void markSourceAllRead("social", HN_QUICK_FEED_ID, "Hacker News 速读"),
+              },
               {
                 label: isPinned ? "取消置顶" : "星标置顶",
                 symbol: isPinned ? "star.slash" : "star",
                 onSelect: () => void toggleSidebarPin(PIN_HN_KEY, "Hacker News 速读"),
+              },
+              { type: "separator" },
+              {
+                label: "更多",
+                symbol: "ellipsis.circle",
+                submenu: [
+                  {
+                    label: "批量整理订阅…",
+                    symbol: "slider.horizontal.3",
+                    onSelect: () =>
+                      openSubscriptionManager({ tab: "subscriptions", kind: "social" }),
+                  },
+                  { type: "separator" },
+                  {
+                    label: "在浏览器打开主页",
+                    symbol: "safari",
+                    onSelect: () => void openUrl(hnHomeUrl),
+                  },
+                  {
+                    label: "复制源链接",
+                    symbol: "link",
+                    onSelect: () =>
+                      void Clipboard.write({ text: hnHomeUrl }).then(() => notify("已复制链接")),
+                  },
+                  { type: "separator" },
+                  {
+                    label: "编辑侧栏…",
+                    symbol: "sidebar.left",
+                    onSelect: enterSidebarEditMode,
+                  },
+                ],
               },
               { type: "separator" },
               {
@@ -1580,9 +1626,15 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
                 onSelect: () => void hideSidebarModule("hn"),
               },
               {
-                label: "编辑侧栏…",
-                symbol: "sidebar.left",
-                onSelect: enterSidebarEditMode,
+                label: "取消订阅",
+                symbol: "trash",
+                destructive: true,
+                onSelect: () =>
+                  requestSubscriptionRemoval({
+                    kind: "hn",
+                    id: HN_QUICK_FEED_ID,
+                    title: "Hacker News 速读",
+                  }),
               },
             ],
             e.pagePosition
