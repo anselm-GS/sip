@@ -592,10 +592,17 @@ pub fn rank_article_stream(
                     })
             };
             if let Some((entries, has_more)) = cached_slice {
-                let db = state.rss_read();
+                let page_ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+                let mut by_id: HashMap<String, RssArticle> = state
+                    .rss_read()
+                    .list_articles_by_ids(&page_ids)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|a| (a.id.clone(), a))
+                    .collect();
                 let mut views = Vec::with_capacity(entries.len());
                 for entry in entries {
-                    if let Ok(Some(art)) = db.get_article(&entry.id) {
+                    if let Some(art) = by_id.remove(&entry.id) {
                         views.push(RankedArticleView {
                             article: art,
                             recommend_reason: entry.reason,

@@ -1126,17 +1126,111 @@ pub fn sync_proofread_segment(seg: &mut Segment, fixed_text: String) {
         seg.words = None;
         return;
     }
-    let span = (seg.end - seg.start).max(0.05);
-    let n = tokens.len() as f64;
-    let rebuilt: Vec<WordTiming> = tokens
-        .into_iter()
-        .enumerate()
-        .map(|(i, tok)| {
-            let s = seg.start + span * (i as f64 / n);
-            let e = seg.start + span * ((i + 1) as f64 / n);
-            WordTiming::new(s, e.max(s + 0.02), tok)
-        })
-        .collect();
+    let tok_keys: Vec<String> = tokens.iter().map(|t| t.trim().to_lowercase()).collect();
+    let word_keys: Vec<String> = words.iter().map(|w| w.w.trim().to_lowercase()).collect();
+    let n = tok_keys.len();
+    let m = word_keys.len();
+
+    // Anchor unchanged prefix, suffix, and LCS middle tokens to their original acoustic timings.
+    let mut pre = 0usize;
+    while pre < n && pre < m && tok_keys[pre] == word_keys[pre] {
+        pre += 1;
+    }
+    let mut suf = 0usize;
+    while suf < n - pre && suf < m - pre && tok_keys[n - 1 - suf] == word_keys[m - 1 - suf] {
+        suf += 1;
+    }
+    let mut anchors: Vec<(usize, usize)> = Vec::with_capacity(pre + suf + 8);
+    for i in 0..pre {
+        anchors.push((i, i));
+    }
+    let mid_n = n - pre - suf;
+    let mid_m = m - pre - suf;
+    if mid_n > 0 && mid_m > 0 && mid_n * mid_m <= 10_000 {
+        let cols = mid_m + 1;
+        let mut dp = vec![0u16; (mid_n + 1) * cols];
+        for i in (0..mid_n).rev() {
+            for j in (0..mid_m).rev() {
+                dp[i * cols + j] = if tok_keys[pre + i] == word_keys[pre + j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < mid_n && j < mid_m {
+            if tok_keys[pre + i] == word_keys[pre + j] {
+                anchors.push((pre + i, pre + j));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    for k in 0..suf {
+        anchors.push((n - suf + k, m - suf + k));
+    }
+
+    let mut rebuilt: Vec<WordTiming> = Vec::with_capacity(n);
+    let mut byte_pos = 0usize;
+    let mut push_tok = |tok: String, s: f64, e: f64, score: Option<f32>| {
+        let (sb, eb) = if let Some(rel) = seg.text[byte_pos..].find(&tok) {
+            let start_b = byte_pos + rel;
+            let end_b = start_b + tok.len();
+            byte_pos = end_b;
+            (Some(start_b as u32), Some(end_b as u32))
+        } else {
+            (None, None)
+        };
+        rebuilt.push(WordTiming { s, e: e.max(s), w: tok, score, sb, eb });
+    };
+
+    let mut prev_t = 0usize;
+    let mut prev_end = seg.start;
+    let mut last_s = seg.start;
+    for (ai, &(ti, wi)) in anchors.iter().enumerate() {
+        let _ = ai;
+        if ti > prev_t {
+            let g_start = prev_end.max(last_s);
+            let g_end = words[wi].s.max(g_start);
+            let span = g_end - g_start;
+            let total_w: f64 = tokens[prev_t..ti].iter().map(|t| t.chars().count().max(1) as f64).sum();
+            let mut cursor = g_start;
+            for tok in tokens[prev_t..ti].iter() {
+                let weight = tok.chars().count().max(1) as f64;
+                let s = cursor;
+                let e = if total_w > 0.0 { cursor + span * (weight / total_w) } else { cursor };
+                push_tok(tok.clone(), s, e, None);
+                last_s = s;
+                cursor = e;
+            }
+        }
+        let orig = &words[wi];
+        let s = orig.s.max(last_s);
+        let e = orig.e.max(s);
+        push_tok(tokens[ti].clone(), s, e, orig.score);
+        last_s = s;
+        prev_end = e;
+        prev_t = ti + 1;
+    }
+    if prev_t < n {
+        let g_start = prev_end.max(last_s);
+        let g_end = seg.end.max(g_start);
+        let span = g_end - g_start;
+        let total_w: f64 = tokens[prev_t..n].iter().map(|t| t.chars().count().max(1) as f64).sum();
+        let mut cursor = g_start;
+        for tok in tokens[prev_t..n].iter() {
+            let weight = tok.chars().count().max(1) as f64;
+            let s = cursor;
+            let e = if total_w > 0.0 { cursor + span * (weight / total_w) } else { cursor };
+            push_tok(tok.clone(), s, e, None);
+            cursor = e;
+        }
+    }
     seg.words = Some(rebuilt);
 }
 
@@ -1443,5 +1537,52 @@ mod tests {
         assert_eq!(words[3].w, "齐");
         assert_eq!(words[3].s, 11.5);
         assert_eq!(words[3].e, 12.0);
+    }
+
+    #[test]
+    fn sync_proofread_anchors_lcs_and_interpolates_edited_spans() {
+        // Acoustic pause between "world" (0.9) and "today" (1.8) must survive an inserted word.
+        let mut seg = Segment {
+            speaker: None,
+            start: 0.0,
+            end: 2.2,
+            text: "Hello world today".into(),
+            words: Some(vec![
+                WordTiming::new(0.0, 0.4, "Hello".into()),
+                WordTiming::new(0.5, 0.9, "world".into()),
+                WordTiming::new(1.8, 2.2, "today".into()),
+            ]),
+        };
+        sync_proofread_segment(&mut seg, "Hello big world today".into());
+        let ws = seg.words.expect("words kept");
+        assert_eq!(ws.len(), 4);
+        assert!((ws[0].s - 0.0).abs() < 1e-6 && (ws[0].e - 0.4).abs() < 1e-6);
+        assert_eq!(ws[1].w, "big");
+        assert!((ws[1].s - 0.4).abs() < 1e-6 && (ws[1].e - 0.5).abs() < 1e-6);
+        assert!((ws[2].s - 0.5).abs() < 1e-6 && (ws[2].e - 0.9).abs() < 1e-6);
+        assert!((ws[3].s - 1.8).abs() < 1e-6 && (ws[3].e - 2.2).abs() < 1e-6);
+        for w in &ws {
+            assert_eq!(&seg.text[w.sb.unwrap() as usize..w.eb.unwrap() as usize], w.w);
+        }
+
+        // Proportional char-length interpolation on edited CJK middle span
+        let mut cjk = Segment {
+            speaker: None,
+            start: 0.0,
+            end: 4.0,
+            text: "强对击".into(),
+            words: Some(vec![
+                WordTiming::new(0.0, 0.5, "强".into()),
+                WordTiming::new(0.5, 1.0, "对".into()),
+                WordTiming::new(1.0, 1.5, "击".into()),
+            ]),
+        };
+        sync_proofread_segment(&mut cjk, "强制对对齐呢".into());
+        let cws = cjk.words.expect("cjk words");
+        assert_eq!(cws.len(), 6);
+        assert!((cws[0].s - 0.0).abs() < 1e-6 && (cws[0].e - 0.5).abs() < 1e-6);
+        assert_eq!(cws[1].w, "制");
+        assert_eq!(cws[2].w, "对");
+        assert!((cws[2].s - 0.5).abs() < 1e-6 && (cws[2].e - 1.0).abs() < 1e-6);
     }
 }

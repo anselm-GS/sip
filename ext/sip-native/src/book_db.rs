@@ -380,6 +380,7 @@ impl BookDb {
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "cache_size", -16000_i64)?;
         conn.pragma_update(None, "mmap_size", 67_108_864_i64)?;
+        conn.pragma_update(None, "journal_size_limit", 33_554_432_i64)?;
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS books (
@@ -1691,6 +1692,17 @@ mod tests {
         invalid.highlight_style = "dotted".to_string();
         db.save_appearance(&invalid)?;
         assert_eq!(db.get_appearance().highlight_style, "marker");
+        Ok(())
+    }
+
+    #[test]
+    fn book_db_sets_journal_size_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = BookDb::open(&dir.path().join("books.db"), dir.path())?;
+        let limit: i64 = db
+            .conn()
+            .pragma_query_value(None, "journal_size_limit", |r| r.get(0))?;
+        assert_eq!(limit, 33_554_432);
         Ok(())
     }
 }

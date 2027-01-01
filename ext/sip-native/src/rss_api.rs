@@ -1365,7 +1365,7 @@ pub async fn refresh_all_personal_feeds(state: &SipState) -> Result<(usize, usiz
     let feeds: Vec<PersonalFeed> = state
         .rss_db
         .lock()
-        .list_personal_feeds()?
+        .list_personal_feeds_light()?
         .into_iter()
         .filter(|f| f.feed_kind != "social")
         .collect();
@@ -1632,72 +1632,142 @@ pub fn parse_opml(xml: &str) -> Result<Vec<OpmlEntry>> {
 pub fn import_opml_detailed(state: &SipState, xml: &str) -> Result<OpmlImportReport> {
     let entries = parse_opml(xml)?;
     let total = entries.len();
-    let mut existing: std::collections::HashSet<String> = state
-        .rss_db
-        .lock()
-        .list_personal_feeds()?
+    let now = chrono::Utc::now().timestamp_millis();
+    let db = state.rss_db.lock();
+    let mut existing: std::collections::HashSet<String> = db
+        .list_personal_feeds_light()?
         .into_iter()
         .map(|f| f.url.trim().to_lowercase())
         .collect();
-    let now = chrono::Utc::now().timestamp_millis();
-    let db = state.rss_db.lock();
+    let mut folders = db.list_feed_folders();
+    let mut folders_set: std::collections::HashSet<String> = folders.iter().cloned().collect();
+    let mut parents = db.get_feed_folder_parents_for_folders(&folders);
+    let mut folders_dirty = false;
+    let mut parents_dirty = false;
+    let mut cleared_folders: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let tx = db.conn().unchecked_transaction()?;
     let mut added = 0usize;
     let mut skipped = 0usize;
     let mut added_feed_ids = Vec::new();
-    for e in entries {
-        let key = e.url.trim().to_lowercase();
-        if !existing.insert(key.clone()) {
-            skipped += 1;
-            continue;
-        }
-        let effective_group = if let Some(parent) = e.parent_group.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let child = e.group_name.trim();
-            let folders = db.list_feed_folders();
-            let parents = db.get_feed_folder_parents();
-            let collides = !child.is_empty()
-                && (child == parent
-                    || parents.values().any(|pv| pv == child)
-                    || (folders.iter().any(|f| f == child)
-                        && parents.get(child).map(String::as_str) != Some(parent)));
-            let target_child = if child.is_empty() {
-                parent.to_string()
-            } else if collides {
-                format!("{parent} · {child}")
-            } else {
-                child.to_string()
-            };
-            if target_child == parent {
-                let _ = db.create_feed_folder(parent);
-            } else {
-                let _ = db.create_feed_folder_with_parent(&target_child, Some(parent));
+    {
+        let mut insert_feed = tx.prepare_cached(
+            "INSERT INTO personal_feeds(id, title, url, group_name, site_url, updated_at, last_error, feed_kind, platform, handle, avatar_url, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(url) DO UPDATE SET
+               title = excluded.title,
+               group_name = CASE WHEN excluded.group_name != '' THEN excluded.group_name ELSE personal_feeds.group_name END,
+               site_url = COALESCE(excluded.site_url, personal_feeds.site_url),
+               updated_at = excluded.updated_at,
+               last_error = excluded.last_error,
+               feed_kind = CASE
+                 WHEN personal_feeds.feed_kind = 'social' OR excluded.feed_kind = 'social' THEN 'social'
+                 WHEN excluded.feed_kind IN ('rss', 'social') THEN excluded.feed_kind
+                 WHEN personal_feeds.feed_kind != '' THEN personal_feeds.feed_kind
+                 ELSE 'rss'
+               END,
+               platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE personal_feeds.platform END,
+               handle = CASE WHEN excluded.handle != '' THEN excluded.handle ELSE personal_feeds.handle END,
+               avatar_url = COALESCE(excluded.avatar_url, personal_feeds.avatar_url),
+               created_at = CASE WHEN personal_feeds.created_at > 0 THEN personal_feeds.created_at ELSE excluded.created_at END",
+        )?;
+        let mut clear_tombstone = tx.prepare_cached(
+            "DELETE FROM rss_sync_tombstones WHERE scope = ?1 AND item_id = ?2",
+        )?;
+        for e in entries {
+            let key = e.url.trim().to_lowercase();
+            if !existing.insert(key.clone()) {
+                skipped += 1;
+                continue;
             }
-            target_child
-        } else {
-            e.group_name
-        };
-        let feed_id = format!("feed:{}", sha256_short(&key));
-        let feed = PersonalFeed {
-            id: feed_id.clone(),
-            title: e.title,
-            url: e.url,
-            group_name: effective_group,
-            site_url: e.site_url,
-            updated_at: 0,
-            last_error: None,
-            unread_count: 0,
-            feed_kind: "rss".to_string(),
-            platform: String::new(),
-            handle: String::new(),
-            avatar_url: None,
-            created_at: now,
-            article_count: 0,
-            latest_published_ts: 0,
-        };
-        if db.upsert_personal_feed(&feed).is_ok() {
-            added += 1;
-            added_feed_ids.push(feed_id);
+            let effective_group = if let Some(parent) = e.parent_group.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let child = e.group_name.trim();
+                let collides = !child.is_empty()
+                    && (child == parent
+                        || parents.values().any(|pv| pv == child)
+                        || (folders_set.contains(child)
+                            && parents.get(child).map(String::as_str) != Some(parent)));
+                let target_child = if child.is_empty() {
+                    parent.to_string()
+                } else if collides {
+                    format!("{parent} · {child}")
+                } else {
+                    child.to_string()
+                };
+                if folders_set.insert(parent.to_string()) {
+                    folders.push(parent.to_string());
+                    folders_dirty = true;
+                }
+                cleared_folders.insert(parent.to_string());
+                if target_child != parent {
+                    if folders_set.insert(target_child.clone()) {
+                        folders.push(target_child.clone());
+                        folders_dirty = true;
+                    }
+                    cleared_folders.insert(target_child.clone());
+                    if !parents.contains_key(parent)
+                        && !parents.values().any(|pv| pv == &target_child)
+                        && parents.get(&target_child).map(String::as_str) != Some(parent)
+                    {
+                        parents.insert(target_child.clone(), parent.to_string());
+                        parents_dirty = true;
+                    }
+                }
+                target_child
+            } else {
+                e.group_name
+            };
+            let feed_id = format!("feed:{}", sha256_short(&key));
+            let res = insert_feed.execute(rusqlite::params![
+                &feed_id,
+                &e.title,
+                &e.url,
+                &effective_group,
+                &e.site_url,
+                0_i64,
+                Option::<&str>::None,
+                "rss",
+                "",
+                "",
+                Option::<&str>::None,
+                now
+            ]);
+            if res.is_ok() {
+                let _ = clear_tombstone.execute(rusqlite::params!["feed", &feed_id]);
+                if !key.is_empty() {
+                    let _ = clear_tombstone.execute(rusqlite::params!["feed_url", &key]);
+                }
+                added += 1;
+                added_feed_ids.push(feed_id);
+            }
+        }
+        for folder in &cleared_folders {
+            let _ = clear_tombstone.execute(rusqlite::params!["folder", folder]);
         }
     }
+    if folders_dirty {
+        tx.execute(
+            "INSERT INTO kv_settings(key, value) VALUES('feed_folders', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![serde_json::to_string(&folders)?],
+        )?;
+    }
+    if parents_dirty {
+        let clean = crate::rss_db::sanitize_folder_parents(&folders, parents);
+        tx.execute(
+            "INSERT INTO kv_settings(key, value) VALUES('feed_folder_parents', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![serde_json::to_string(&clean)?],
+        )?;
+    }
+    if folders_dirty || parents_dirty {
+        tx.execute(
+            "INSERT INTO kv_settings(key, value) VALUES('subscriptions_org_updated_at', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![now.to_string()],
+        )?;
+    }
+    tx.commit()?;
     Ok(OpmlImportReport {
         added,
         skipped,

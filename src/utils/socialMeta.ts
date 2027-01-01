@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 由 desktopPlatform 提供系统判断。依赖 SocialPostMeta, SocialVideoMeta, SocialLinkCard, RssArticle from ../types and bookServer from ../store/bookStore
- * [OUTPUT]: Pinterest 使用图片平台标记。提供缩略图回退。exports SHOW_XHS_UI_ENTRY, MAC_SAFARI_UA, isMacPlatform, isWindowsPlatform, isBenignWebViewError, formatLoginLoadError, SOCIAL_PLATFORM_REGISTRY, resolveSocialMediaUrl, rewriteVaultAssetUrl, unwrapSocialProxyUrl, extractSocialThumbnail, extractArticleThumbnail, extractArticleMediaFlags, looksLikeBinaryGarbage, extractArticleSocialPlainText, parseSocialMeta, platformBadgeMeta, inferSocialAuthPlatform, stripLegacyQuotedTail, extractSocialPlainText, prepareSocialArticleView, formatDisplaySocialHandle, and dedupeSocialSummary
+ * [OUTPUT]: Pinterest 使用图片平台标记。提供缩略图回退。exports SHOW_XHS_UI_ENTRY, MAC_SAFARI_UA, isMacPlatform, isWindowsPlatform, isBenignWebViewError, formatLoginLoadError, SOCIAL_PLATFORM_REGISTRY, resolveSocialMediaUrl, rewriteVaultAssetUrl, unwrapSocialProxyUrl, extractSocialThumbnail, extractArticleThumbnail, extractArticleMediaFlags, looksLikeBinaryGarbage, extractArticleSocialPlainText, parseSocialMeta, getSocialMetaCacheSizeForTest, clearSocialMetaCacheForTest, platformBadgeMeta, inferSocialAuthPlatform, stripLegacyQuotedTail, extractSocialPlainText, prepareSocialArticleView, formatDisplaySocialHandle, and dedupeSocialSummary
  * [POS]: Single source of truth for parsing structured social envelopes, normalizing/re-signing proxy media URLs, inferring auth prompts, cleaning legacy quote pollution, and deduplicating social headlines across StreamList, ArticleReader, SocialStreamView, Sidebar, PreviewDrawer, DiscoverView, and SocialLoginDialog
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -904,6 +904,27 @@ function resolveLinkCard(c?: SocialLinkCard | null): SocialLinkCard | null {
 const parsedSocialMetaCache = new Map<string, SocialPostMeta | null>();
 const MAX_SOCIAL_META_CACHE = 2000;
 
+function setCachedSocialMeta(raw: string, val: SocialPostMeta | null): SocialPostMeta | null {
+  if (parsedSocialMetaCache.has(raw)) {
+    parsedSocialMetaCache.delete(raw);
+  }
+  while (parsedSocialMetaCache.size >= MAX_SOCIAL_META_CACHE) {
+    const oldest = parsedSocialMetaCache.keys().next().value;
+    if (oldest !== undefined) parsedSocialMetaCache.delete(oldest);
+    else break;
+  }
+  parsedSocialMetaCache.set(raw, val);
+  return val;
+}
+
+export function getSocialMetaCacheSizeForTest(): number {
+  return parsedSocialMetaCache.size;
+}
+
+export function clearSocialMetaCacheForTest(): void {
+  parsedSocialMetaCache.clear();
+}
+
 export function parseSocialMeta(raw?: string | null): SocialPostMeta | null {
   if (!raw) return null;
   if (parsedSocialMetaCache.has(raw)) {
@@ -912,8 +933,7 @@ export function parseSocialMeta(raw?: string | null): SocialPostMeta | null {
   try {
     const parsed = JSON.parse(raw) as SocialPostMeta;
     if (!parsed || typeof parsed !== "object") {
-      parsedSocialMetaCache.set(raw, null);
-      return null;
+      return setCachedSocialMeta(raw, null);
     }
     const rawLinks = Array.isArray(parsed.links) ? parsed.links : [];
     const primaryCard = resolveLinkCard(parsed.linkCard ?? null);
@@ -948,15 +968,9 @@ export function parseSocialMeta(raw?: string | null): SocialPostMeta | null {
       truncated: Boolean(parsed.truncated),
       longtextChecked: Boolean(parsed.longtextChecked),
     };
-    if (parsedSocialMetaCache.size >= MAX_SOCIAL_META_CACHE) {
-      const oldest = parsedSocialMetaCache.keys().next().value;
-      if (oldest !== undefined) parsedSocialMetaCache.delete(oldest);
-    }
-    parsedSocialMetaCache.set(raw, normalized);
-    return normalized;
+    return setCachedSocialMeta(raw, normalized);
   } catch {
-    parsedSocialMetaCache.set(raw, null);
-    return null;
+    return setCachedSocialMeta(raw, null);
   }
 }
 

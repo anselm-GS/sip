@@ -1,6 +1,6 @@
 /**
  * [INPUT]: EpisodeDetail 的字幕、翻译、时间校准和节目简介。
- * [OUTPUT]: 提供播放器时间、章节、搜索和漏译。统一字幕导出模式与可用句数。
+ * [OUTPUT]: 提供播放器时间与区间校准（playbackInterval 防止插播广告拉长前句）、词级校准与缓存的 timedLines、章节、搜索、漏译和跟读载荷。统一字幕导出模式与可用句数。
  * [POS]: 两种字幕布局和播放器共享同一套时间规则。原始时间用于保存。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -15,7 +15,7 @@ export type Display="orig"|"zh"|"both";
 export const findTick=signal(0);
 export const loopLine=signal<number|null>(null);
 export const shadowMode=signal(false);
-export const shadowTriggerSignal=signal<{idx:number;text:string;duration:number;nonce:number}|null>(null);
+export const shadowTriggerSignal=signal<{idx:number;text:string;duration:number;start?:number;end?:number;episodeId?:string;nonce:number}|null>(null);
 export const playhead=signal(0);
 export const sleepUntil=signal(0);
 export const upNext=signal<{id:string;title:string}[]>([]);
@@ -33,6 +33,30 @@ export function playbackTime(at:number,t?:Timing){
     if(at<p.refEnd)return Math.max(0,p.playStart+offset+(i===0?at-p.refStart:Math.max(0,at-p.refStart)));
   }
   return Math.max(0,at+last.playStart-last.refStart+offset);
+}
+export function playbackInterval(start:number,end:number,t?:Timing):{start:number;end:number}{
+  const pieces=t?.map?.pieces??[];
+  const offset=t?.offset??0;
+  if(!pieces.length){
+    const s=Math.max(0,start+offset);
+    return {start:s,end:Math.max(s,end+offset)};
+  }
+  const s=playbackTime(start,t);
+  const last=pieces[pieces.length-1];
+  let e:number|undefined;
+  for(let i=0;i<pieces.length;i++){
+    const p=pieces[i];
+    if(end<=p.refEnd){
+      const clamped=Math.min(end,p.refEnd);
+      const rel=i===0?clamped-p.refStart:Math.max(0,clamped-p.refStart);
+      e=Math.max(0,p.playStart+offset+rel);
+      break;
+    }
+  }
+  if(e===undefined){
+    e=Math.max(0,end+last.playStart-last.refStart+offset);
+  }
+  return {start:s,end:Math.max(s,e)};
 }
 export function toContentTime(playSec:number,t?:Timing){
   const pieces=t?.map?.pieces??[];
@@ -139,10 +163,49 @@ export function nudgeTimeMap(t:Timing|undefined,deltaSecs:number,totalDuration:n
 }
 export const alignBarOpen=signal(false);
 export const autoAlignState=signal<{episodeId:string;status:"checking"|"aligned"|"same"|"manual"|"unknown"|"failed";method?:string;offsetSecs?:number;piecesCount?:number}|null>(null);
+type TimedLinesCacheEntry = {
+  segments: TranscriptSegment[];
+  offset: number | null | undefined;
+  map: Timing["map"] | undefined;
+  revision: string | undefined;
+  result: TranscriptSegment[];
+};
+const timedLinesCache = new WeakMap<NonNullable<EpisodeDetail["transcript"]>, TimedLinesCacheEntry>();
 export function timedLines(d:EpisodeDetail|null){
-  const lines=d?.transcript?.segments??[], t=d?.study;
+  const transcript=d?.transcript;
+  const lines=transcript?.segments??[], t=d?.study;
   if(!t?.offset&&!t?.map?.pieces?.length)return lines;
-  return lines.map(s=>({...s,start:playbackTime(s.start,t),end:playbackTime(s.end,t)}));
+  if(transcript){
+    const cached=timedLinesCache.get(transcript);
+    if(
+      cached &&
+      cached.segments===lines &&
+      cached.offset===t?.offset &&
+      cached.map===t?.map &&
+      cached.revision===t?.revision
+    ){
+      return cached.result;
+    }
+  }
+  const result=lines.map(s=>{
+    const iv=playbackInterval(s.start,s.end,t);
+    if(!s.words?.length)return {...s,start:iv.start,end:iv.end};
+    const words=s.words.map(w=>{
+      const wiv=playbackInterval(w.s,w.e,t);
+      return {...w,s:wiv.start,e:Math.max(wiv.start,wiv.end)};
+    });
+    return {...s,start:iv.start,end:iv.end,words};
+  });
+  if(transcript){
+    timedLinesCache.set(transcript,{
+      segments:lines,
+      offset:t?.offset,
+      map:t?.map,
+      revision:t?.revision,
+      result,
+    });
+  }
+  return result;
 }
 export function matches(lines:TranscriptSegment[],zh:EpisodeDetail["zh"],query:string){
   const q=query.trim().toLowerCase();

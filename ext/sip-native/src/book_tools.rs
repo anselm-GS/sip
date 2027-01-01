@@ -75,6 +75,8 @@ pub fn calibre_search(state: &SipState, library_path: &str, query: &str, recent:
     let _ = state.book_db.lock().set_kv("calibre_path", library_path.trim());
 
     let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "query_only", true)?;
     let lim = limit.clamp(1, 80);
 
     let base_select = "SELECT b.id, b.title, b.path, b.has_cover, b.last_modified,

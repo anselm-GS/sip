@@ -210,6 +210,9 @@ async fn time_text(text: &str, pcm: Option<&[f32]>, offset: f64, len: f64, ctx: 
 
 /// Resolves the API key for a cloud ASR service (trimmed non-empty), sharing `deepseek` key when protocol is `"deepseek"`.
 pub fn resolve_api_key(cfg: &CloudAsr) -> Option<String> {
+    if !cfg.needs_key.unwrap_or(true) {
+        return None;
+    }
     crate::llm::get_key(&format!("asr.{}", cfg.id))
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty())

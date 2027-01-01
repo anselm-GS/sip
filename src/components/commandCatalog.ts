@@ -1,6 +1,6 @@
 /**
  * [INPUT]: globalShortcuts 显示本机组合键。i18n 提供命令和分组名称。SipShell 提供当前可用的分栏操作。depends on Clipboard from "nsh", sipApi, appStore, bookStore, openSubscriptionManager from FeedGroups, Icons, PLATFORM_ORDER/platformBadgeMeta from socialMeta, SIP_THEMES from tokens
- * [OUTPUT]: 收藏命令复用侧栏入口。buildCommandCatalog 只构造固定操作。buildLibraryCommands 延迟构造订阅和书籍命令。复制命令读取剪贴板结果后提示。WorkspaceCommands 区分文章和播放器。exports CommandAction interface (含精简展示标签与隐藏 keywords 检索词) and buildCommandCatalog() reactive command list builder (含订阅整理台快捷指令) for Spotlight Cmd+K
+ * [OUTPUT]: 收藏命令复用侧栏入口。buildCommandCatalog 只构造固定操作。buildLibraryCommands 延迟构造订阅和书籍命令。getCommandSearchEntry 按稳定命令 id 缓存小写检索字段（不受未读数变化影响）。复制命令读取剪贴板结果后提示。WorkspaceCommands 区分文章和播放器。exports CommandAction interface (含精简展示标签与隐藏 keywords 检索词)、CommandSearchEntry、getCommandSearchEntry、clearCommandHaystackCache and buildCommandCatalog() reactive command list builder (含订阅整理台快捷指令) for Spotlight Cmd+K
  * [POS]: Static + subscribed-channel command registry extracted from CommandModal to keep modal UI concise and modular
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -96,6 +96,50 @@ export interface CommandAction {
   shortcut?: string;
   icon: string;
   run: () => void;
+}
+
+export interface CommandSearchEntry {
+  item: CommandAction;
+  title: string;
+  text: string;
+}
+
+interface CachedHaystack {
+  label: string;
+  group: string;
+  keywords: string;
+  title: string;
+  text: string;
+}
+
+// Keyed by stable command id so unread count updates on feeds/shows never invalidate search haystacks.
+const commandHaystackCache = new Map<string, CachedHaystack>();
+
+export function getCommandSearchEntry(item: CommandAction): CommandSearchEntry {
+  const keywords = item.keywords ?? "";
+  const cached = commandHaystackCache.get(item.id);
+  if (
+    cached &&
+    cached.label === item.label &&
+    cached.group === item.group &&
+    cached.keywords === keywords
+  ) {
+    return { item, title: cached.title, text: cached.text };
+  }
+  const title = item.label.toLowerCase();
+  const text = `${item.label} ${item.group} ${keywords}`.toLowerCase();
+  commandHaystackCache.set(item.id, {
+    label: item.label,
+    group: item.group,
+    keywords,
+    title,
+    text,
+  });
+  return { item, title, text };
+}
+
+export function clearCommandHaystackCache(): void {
+  commandHaystackCache.clear();
 }
 
 export interface WorkspaceCommands {

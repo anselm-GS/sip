@@ -61,7 +61,7 @@ impl RssDb {
                     )
                     .optional()?;
                 if current_path.as_deref() != Some(canon.as_str()) {
-                    for other in self.list_obsidian_sources()? {
+                    for other in self.list_obsidian_source_roots()? {
                         if other.id == prefs.id {
                             continue;
                         }
@@ -118,14 +118,13 @@ impl RssDb {
     }
 
     pub fn list_obsidian_sources(&self) -> Result<Vec<ObsidianSource>> {
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare_cached(
             "SELECT os.id, os.name, os.folder_path, os.vault_root, os.recursive,
                     os.writeback_mode, os.enabled, os.file_count, os.last_scan_at, os.created_at,
-                    (SELECT COUNT(*) FROM articles a
-                     WHERE a.source_id = os.id AND a.origin = 'obsidian'
-                       AND a.id NOT IN (SELECT article_id FROM read_state)) AS unread_count,
+                    COALESCE(s.unread_count, 0) AS unread_count,
                     COALESCE(os.group_name, '') AS group_name
              FROM obsidian_sources os
+             LEFT JOIN source_stats s ON s.origin = 'obsidian' AND s.source_id = os.id
              ORDER BY os.created_at ASC, os.name ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -147,11 +146,61 @@ impl RssDb {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    pub fn list_obsidian_source_roots(&self) -> Result<Vec<ObsidianSource>> {
+        let mut stmt = self.conn().prepare_cached(
+            "SELECT id, name, folder_path, vault_root, recursive,
+                    writeback_mode, enabled, file_count, last_scan_at, created_at,
+                    COALESCE(group_name, '') AS group_name
+             FROM obsidian_sources
+             ORDER BY created_at ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ObsidianSource {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                folder_path: r.get(2)?,
+                vault_root: r.get(3)?,
+                recursive: r.get::<_, i32>(4)? != 0,
+                writeback_mode: r.get(5)?,
+                group_name: r.get(10)?,
+                enabled: r.get::<_, i32>(6)? != 0,
+                file_count: r.get(7)?,
+                last_scan_at: r.get(8)?,
+                created_at: r.get(9)?,
+                unread_count: 0,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     pub fn get_obsidian_source(&self, id: &str) -> Result<Option<ObsidianSource>> {
-        Ok(self
-            .list_obsidian_sources()?
-            .into_iter()
-            .find(|s| s.id == id))
+        let mut stmt = self.conn().prepare_cached(
+            "SELECT os.id, os.name, os.folder_path, os.vault_root, os.recursive,
+                    os.writeback_mode, os.enabled, os.file_count, os.last_scan_at, os.created_at,
+                    COALESCE(s.unread_count, 0) AS unread_count,
+                    COALESCE(os.group_name, '') AS group_name
+             FROM obsidian_sources os
+             LEFT JOIN source_stats s ON s.origin = 'obsidian' AND s.source_id = os.id
+             WHERE os.id = ?1",
+        )?;
+        Ok(stmt
+            .query_row(params![id], |r| {
+                Ok(ObsidianSource {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    folder_path: r.get(2)?,
+                    vault_root: r.get(3)?,
+                    recursive: r.get::<_, i32>(4)? != 0,
+                    writeback_mode: r.get(5)?,
+                    group_name: r.get(11)?,
+                    enabled: r.get::<_, i32>(6)? != 0,
+                    file_count: r.get(7)?,
+                    last_scan_at: r.get(8)?,
+                    created_at: r.get(9)?,
+                    unread_count: r.get(10)?,
+                })
+            })
+            .optional()?)
     }
 
     pub fn upsert_obsidian_source(
@@ -458,13 +507,20 @@ impl RssDb {
 
     pub fn list_obsidian_allowed_roots(&self) -> Vec<String> {
         let mut roots = Vec::new();
-        if let Ok(sources) = self.list_obsidian_sources() {
-            for s in sources {
-                if !s.folder_path.is_empty() {
-                    roots.push(s.folder_path);
-                }
-                if !s.vault_root.is_empty() {
-                    roots.push(s.vault_root);
+        if let Ok(mut stmt) = self
+            .conn()
+            .prepare_cached("SELECT folder_path, vault_root FROM obsidian_sources")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (folder_path, vault_root) in rows.flatten() {
+                    if !folder_path.is_empty() {
+                        roots.push(folder_path);
+                    }
+                    if !vault_root.is_empty() {
+                        roots.push(vault_root);
+                    }
                 }
             }
         }

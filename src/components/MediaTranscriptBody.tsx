@@ -1,6 +1,6 @@
 /**
  * [INPUT]: knowledge 按当前来源提供划线。List 回收字幕行。study 共享查找、校准、跟读与循环。restoreTranscript 交换两版字幕。TranscriptionControls 提供换引擎重转和任务操作。recognition 读取模型、语言和可用引擎。SelectionBar 显示整句与选段工具。WordCard 保存字幕原句、译文和起止时间。Popup/SipPopoverCard 提供顶栏「更多」自定义下拉菜单。SIP_ACCENT 提供品牌橙。使用 Overlay、signal、Text、View, appStore, types, utils/format, Icons, SipPixelFriend
- * [OUTPUT]: 实时字幕按播放位置跟随。手动滚动后可回到当前句。复制和导出与音轨、校准分组显示。字幕工具条去底线轻浮，未翻译提示收进圆角小卡，底部「回到当前句」升级为单层浅色玻璃胶囊（含循环分割线）。区分转写与翻译失败。长节目按小时显示时间。右侧字幕文稿跟随全局正文字号（较长文正文收敛 2px），不随视频画面字幕字号联动。exports MediaTranscriptBody reusable synced bilingual transcript view with compact overflow toolbar, progressive-disclosure transcription & quote actions
+ * [OUTPUT]: 实时字幕按播放位置跟随，切集且无活跃句时回到列表顶部并仅在 List 挂载后记录跟随键。手动滚动后可回到当前句（末尾越界回退至末句）。跟读时锁定触发句至退出或切换下一句。复制和导出与音轨、校准分组显示。字幕工具条去底线轻浮，未翻译提示收进圆角小卡，底部「回到当前句」升级为单层浅色玻璃胶囊（含循环分割线）。区分转写与翻译失败。长节目按小时显示时间。右侧字幕文稿跟随全局正文字号（较长文正文收敛 2px），不随视频画面字幕字号联动。exports MediaTranscriptBody, resolveReturnToCurrentIndex
  * [POS]: Shared transcript view mounted inside MediaCompanionPanel (side mode) or directly below player (below mode)
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -13,13 +13,13 @@ import { mediaPassage,translateTool } from "../store/selection";
 import { parseHighlightColor } from "../utils/textHighlights";
 import { createProgrammaticScrollGuard, extractWheelDelta, isVerticalWheelIntent, resolveTranscriptFollowTarget } from "../utils/scrollFollowIntent";
 import { isUpcomingOrLiveError } from "../utils/subtitlePieces";
-import { ShadowingBar } from "./ShadowingBar";
+import { ShadowingBar, type ShadowLatchedTarget } from "./ShadowingBar";
 import { LookupSentence, wordCardsEnabled } from "./WordCard";
 import { activeThemePalette, SIP_ACCENT, SIP_BACKDROP } from "../utils/tokens";
 import { cleanup, Clipboard, colorScheme, Overlay,type Bounds, computed, List, signal, Text, View,effect,untracked,type ListRef } from "nsh";
 import {Input} from "nsh/base";
 import { sipApi } from "../api/client";
-import { alignBarOpen, anchorTimeMap, effectiveOffset, formatOffset, playbackTime, playhead, timedLines, finding, findTick, loopLine, shadowMode, matches, pane, editLine, missing } from "../store/study";
+import { alignBarOpen, anchorTimeMap, effectiveOffset, formatOffset, playbackTime, playhead, timedLines, finding, findTick, loopLine, shadowMode, shadowTriggerSignal, matches, pane, editLine, missing } from "../store/study";
 import { MediaAlignBar } from "./MediaAlignBar";
 import { cancelCuePolish, polishEpisodeTranscript, polishState } from "../utils/cuePolish";
 import { needsSentencing } from "../utils/cueSentencing";
@@ -75,6 +75,15 @@ import { Popup, popupAnchor, SipPopoverCard } from "./Popup";
 import { SipPixelFriend } from "./SipPixelFriend";
 import { SipSpinner } from "./SipArt";
 import { SipButton } from "./SipButton";
+
+export function resolveReturnToCurrentIndex(
+  segs: readonly { end: number }[],
+  pos: number,
+  mapTime: (raw: number) => number,
+): number {
+  const found = segs.findIndex((s) => mapTime(s.end) >= pos);
+  return found >= 0 ? found : (segs.length > 0 && pos > mapTime(segs[segs.length - 1].end) ? segs.length - 1 : 0);
+}
 
 export interface MediaTranscriptBodyProps {
   detail: () => EpisodeDetail;
@@ -263,6 +272,30 @@ export function MediaTranscriptBody(props: MediaTranscriptBodyProps) {
 
   const isLiveTranscript = computed(() => props.detail().transcript?.source === "live");
   const timedSegs = computed(() => timedLines(props.detail()));
+  const latchedShadow = signal<ShadowLatchedTarget | null>(null);
+  let lastShadowNonce = 0;
+  effect(() => {
+    if (!shadowMode()) {
+      latchedShadow.set(null);
+      return;
+    }
+    const trig = shadowTriggerSignal() as { idx: number; text: string; duration: number; nonce: number; start?: number; end?: number; episodeId?: string } | null;
+    if (!trig || trig.nonce === lastShadowNonce) return;
+    const epId = props.detail().episode.id;
+    if (trig.episodeId && trig.episodeId !== epId) return;
+    lastShadowNonce = trig.nonce;
+    const seg = props.detail().transcript?.segments[trig.idx];
+    const start = trig.start ?? (seg ? timeAt(seg.start) : 0);
+    const end = trig.end ?? (seg ? timeAt(seg.end) : start + Math.max(1, trig.duration));
+    latchedShadow.set({
+      idx: trig.idx,
+      text: trig.text || seg?.text || "",
+      duration: trig.duration || Math.max(1, end - start),
+      start,
+      end,
+      episodeId: trig.episodeId ?? epId,
+    });
+  });
   const listRef = signal<ListRef | null>(null);
   let lastFollowedKey = "";
   let lastFollowedIdx = -1;
@@ -377,9 +410,23 @@ export function MediaTranscriptBody(props: MediaTranscriptBodyProps) {
   let lastEpId="";
   effect(()=>{
     const d=props.detail(),next=d.episode.id+":"+d.study?.revision;
-    if(d.episode.id!==lastEpId){lastEpId=d.episode.id;alignBarOpen.set(false);}
+    const switchedEp = d.episode.id !== lastEpId;
+    if(switchedEp){
+      lastEpId=d.episode.id;
+      alignBarOpen.set(false);
+      latchedShadow.set(null);
+    }
     if(next===key)return;
     key=next;clearSettleTimers();lastFollowedKey="";lastFollowedIdx=-1;lastLayoutKey="";viewableMin=-1;viewableMax=-1;anchor.set(null);query.set("");hit.set(0);selectedLineIdx.set(null);toolsVisible.set(false);excerpt.set(null);loopLine.set(null);follow.set(true);
+    if (switchedEp) {
+      untracked(() => {
+        const l = listRef();
+        if (l && props.activeSegmentIndex() < 0 && (d.transcript?.segments.length ?? 0) > 0) {
+          scrollGuard.markProgrammatic();
+          l.scrollToIndex({ index: 0, animated: false, viewPosition: 0 });
+        }
+      });
+    }
   });
   const anchoring = signal(false);
   async function anchorCueHere(refStart: number) {
@@ -437,8 +484,12 @@ export function MediaTranscriptBody(props: MediaTranscriptBodyProps) {
           }
           if (max >= 0) { viewableMin = min; viewableMax = max; }
         }}
-        onScrollDragStart={()=>{clearSettleTimers();scrollGuard.clear();follow.set(false);lastFollowedKey="";lastFollowedIdx=-1;anchor.set(null);}}
+        onScrollDragStart={()=>{
+          if(scrollGuard.isProgrammatic())return;
+          clearSettleTimers();scrollGuard.clear();follow.set(false);lastFollowedKey="";lastFollowedIdx=-1;anchor.set(null);
+        }}
         onWheel={(e: any)=>{
+          // Physical wheel input always unpins; preserve extractWheelDelta + vertical intent check.
           const { deltaX, deltaY } = extractWheelDelta(e);
           if(!isVerticalWheelIntent({deltaX, deltaY}))return;
           clearSettleTimers();scrollGuard.clear();follow.set(false);lastFollowedKey="";lastFollowedIdx=-1;anchor.set(null);
@@ -516,8 +567,10 @@ export function MediaTranscriptBody(props: MediaTranscriptBodyProps) {
                         return;
                       }
                       anchor.set(null);excerpt.set(null);selectedLineIdx.set(idx());toolsVisible.set(true);
-                      lastFollowedKey = det().episode.id + ":" + idx();
-                      lastFollowedIdx = idx();
+                      if (listRef()) {
+                        lastFollowedKey = det().episode.id + ":" + idx();
+                        lastFollowedIdx = idx();
+                      }
                       follow.set(true);
                       props.onSeek(timeAt(seg().start));
                     }}>
@@ -1258,24 +1311,46 @@ export function MediaTranscriptBody(props: MediaTranscriptBodyProps) {
             </View>
           </If>
           <ShadowingBar
-            activeIndex={() => Math.max(0, props.activeSegmentIndex())}
+            episodeId={() => props.detail().episode.id}
+            activeIndex={() => latchedShadow()?.idx ?? Math.max(0, props.activeSegmentIndex())}
             activeText={() => {
+              const frozen = latchedShadow();
+              if (frozen) return frozen.text;
               const i = Math.max(0, props.activeSegmentIndex());
               return props.detail().transcript?.segments[i]?.text ?? "";
             }}
             activeDuration={() => {
+              const frozen = latchedShadow();
+              if (frozen) return frozen.duration;
               const i = Math.max(0, props.activeSegmentIndex());
               const s = props.detail().transcript?.segments[i];
               return s ? Math.max(1, s.end - s.start) : 3;
             }}
-            onReplaySentence={() => {
+            onReplaySentence={(frozen) => {
+              const target = frozen ?? latchedShadow();
+              if (target) {
+                const start = target.start ?? (() => {
+                  const s = props.detail().transcript?.segments[target.idx];
+                  return s ? timeAt(s.start) : 0;
+                })();
+                props.onSeek(start);
+                return;
+              }
               const i = Math.max(0, props.activeSegmentIndex());
               const s = props.detail().transcript?.segments[i];
               if (s) props.onSeek(timeAt(s.start));
             }}
-            onNextSentence={() => {
+            onNextSentence={(frozen) => {
               const segs = props.detail().transcript?.segments ?? [];
-              const next = Math.min(segs.length - 1, Math.max(0, props.activeSegmentIndex()) + 1);
+              const target = frozen ?? latchedShadow();
+              const baseIdx = target ? target.idx : Math.max(0, props.activeSegmentIndex());
+              latchedShadow.set(null);
+              const next = baseIdx + 1;
+              if (next >= segs.length) {
+                shadowMode.set(false);
+                notify("已完成最后一句跟读");
+                return;
+              }
               const s = segs[next];
               if (s) props.onSeek(timeAt(s.start));
             }}
@@ -1299,13 +1374,13 @@ export function MediaTranscriptBody(props: MediaTranscriptBodyProps) {
                     style={{ cursor: "pointer" }}
                     class="flex-row items-center gap-1.5 px-3 py-1.5 hover:bg-accent active:opacity-75"
                     onPress={()=>{
-                      const targetIdx = resolveTranscriptFollowTarget({
-                        segments: timedSegs(),
-                        activeIndex: props.activeSegmentIndex(),
-                        currentTime: props.currentTime?.() ?? playhead(),
-                        isTranscribing: Boolean(transcribeTask()),
-                        forceNearest: true,
-                      });
+                      const segs = props.detail().transcript?.segments ?? [];
+                      const pos = props.currentTime?.() ?? playhead();
+                      const active = props.activeSegmentIndex();
+                      const targetIdx =
+                        active >= 0 && active < segs.length
+                          ? active
+                          : resolveReturnToCurrentIndex(segs, pos, timeAt);
                       lastFollowedKey = "";
                       lastFollowedIdx = -1;
                       follow.set(true);

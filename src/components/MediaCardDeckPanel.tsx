@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Popup 在根层显示菜单。SIP_ACCENT 提供品牌橙。depends on ArtControls, nsh primitives (Dialog, cleanup, computed, effect, Image, Scroll, signal, Text, View), sipApi, appStore (cardDeckNavTick, companionPrefs, hasAiReady, isProviderReadyInSettings, localAgents, notify, openSettingsPage, previewSession, sipSettings, startAiStreamPoll, unifiedSettings), Icons, SipAiCraftStage, SipArt (SipSpinner), SipButton, SipEmptyState
- * [OUTPUT]: exports MediaCardDeckPanel and clearCardDeckMemoryCache unified full-width Joka-style 3:4 Xiaohongshu multi-slide workspace for Media Episodes, RSS Articles, Social Posts, and Preview Clips (honoring cardsProvider/cardsModel scenario routing, configurable target card count or unlimited auto mode, live CLI queue/progress & cancellation, anti-fallback cache healing, keyboard ←/→ paging, and full-screen Lightbox)
+ * [OUTPUT]: exports MediaCardDeckPanel, clearCardDeckMemoryCache, rememberCardDeckForTest, and getCardDeckCacheStatsForTest unified full-width Joka-style 3:4 Xiaohongshu multi-slide workspace for Media Episodes, RSS Articles, Social Posts, and Preview Clips (honoring cardsProvider/cardsModel scenario routing, configurable target card count or unlimited auto mode, live CLI queue/progress & cancellation, anti-fallback cache healing, 24-deck / 4-image-buffer LRU cache, keyboard ←/→ paging, and full-screen Lightbox)
  * [POS]: Inline "卡片" tab inside both MediaCompanionPanel and ArticleReader right inspector
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -55,7 +55,7 @@ import { SipSpinner } from "./SipArt";
 import { SipButton } from "./SipButton";
 import { SipEmptyState } from "./SipEmptyState";
 
-interface XhsSlideItem {
+export interface XhsSlideItem {
   kind: "cover" | "point" | "summary";
   kicker?: string;
   title: string;
@@ -66,7 +66,7 @@ interface XhsSlideItem {
   imageUrl?: string;
 }
 
-interface CachedCardDeck {
+export interface CachedCardDeck {
   slides: XhsSlideItem[];
   images: string[];
   themeId: string;
@@ -81,11 +81,21 @@ interface CachedCardDeck {
   engineKey: string;
 }
 
-// Session-level LRU cache so switching tabs or revisiting articles/episodes opens cards in 0ms with zero spinner
+// Session-level LRU cache: keep up to 24 slide decks for metadata, but retain base64 images only for the 4 newest entries
+const MAX_DECK_CACHE = 24;
+const MAX_RENDERED_IMAGE_DECKS = 4;
 const DECK_MEMORY_CACHE = new Map<string, CachedCardDeck>();
 
 export function clearCardDeckMemoryCache() {
   DECK_MEMORY_CACHE.clear();
+}
+
+export function getCardDeckCacheStatsForTest(): { deckCount: number; imageDeckCount: number } {
+  let imageDeckCount = 0;
+  for (const v of DECK_MEMORY_CACHE.values()) {
+    if (v.images.length > 0) imageDeckCount++;
+  }
+  return { deckCount: DECK_MEMORY_CACHE.size, imageDeckCount };
 }
 
 function isFallbackSourceLabel(src: string): boolean {
@@ -97,13 +107,34 @@ function isFallbackSourceLabel(src: string): boolean {
   );
 }
 
+function pruneDeckImageBuffers() {
+  let retainedImages = 0;
+  const keys = Array.from(DECK_MEMORY_CACHE.keys());
+  for (let i = keys.length - 1; i >= 0; i--) {
+    const k = keys[i];
+    const v = DECK_MEMORY_CACHE.get(k);
+    if (!v || v.images.length === 0) continue;
+    if (retainedImages < MAX_RENDERED_IMAGE_DECKS) {
+      retainedImages++;
+    } else {
+      DECK_MEMORY_CACHE.set(k, { ...v, images: [] });
+    }
+  }
+}
+
 function rememberDeck(key: string, entry: CachedCardDeck) {
   if (DECK_MEMORY_CACHE.has(key)) DECK_MEMORY_CACHE.delete(key);
   DECK_MEMORY_CACHE.set(key, entry);
-  if (DECK_MEMORY_CACHE.size > 24) {
+  while (DECK_MEMORY_CACHE.size > MAX_DECK_CACHE) {
     const oldest = DECK_MEMORY_CACHE.keys().next().value;
-    if (oldest) DECK_MEMORY_CACHE.delete(oldest);
+    if (oldest !== undefined) DECK_MEMORY_CACHE.delete(oldest);
+    else break;
   }
+  pruneDeckImageBuffers();
+}
+
+export function rememberCardDeckForTest(key: string, entry: CachedCardDeck) {
+  rememberDeck(key, entry);
 }
 
 export function MediaCardDeckPanel(props: {
@@ -469,17 +500,30 @@ export function MediaCardDeckPanel(props: {
       const cacheKey = deckCacheKey(kind(), id, wantCount);
       const cached = DECK_MEMORY_CACHE.get(cacheKey);
       const staleFallback = Boolean(cached?.isFallback && eng.ready && cached.engineKey !== eng.key);
-      if (cached && cached.images.length > 0 && !staleFallback) {
+      if (cached && cached.slides.length > 0 && !staleFallback) {
         slides.set(cached.slides);
-        images.set(cached.images);
         activeTheme.set(cached.themeId);
         activeFont.set(cached.fontId);
         if (cached.aspectRatio) ratioOverride.set(cached.aspectRatio);
         loadedTargetCount.set(cached.targetCount);
-        currentIdx.set(Math.min(cached.currentIdx, cached.images.length - 1));
         showTitle.set(cached.showTitle);
         episodeTitle.set(cached.episodeTitle);
         sourceLabel.set(cached.sourceLabel);
+        if (cached.images.length > 0) {
+          images.set(cached.images);
+          currentIdx.set(Math.min(cached.currentIdx, cached.images.length - 1));
+          rememberDeck(cacheKey, cached);
+          return;
+        }
+        images.set([]);
+        currentIdx.set(Math.min(cached.currentIdx, cached.slides.length - 1));
+        void renderDeck(
+          cached.slides,
+          cached.themeId,
+          cached.fontId,
+          cached.showTitle,
+          cached.episodeTitle
+        );
         return;
       }
       if (staleFallback) {

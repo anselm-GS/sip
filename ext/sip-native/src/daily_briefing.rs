@@ -17,6 +17,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use subcast_core::{llm, ops, settings};
 
@@ -43,25 +44,37 @@ use translation::{best_snippet, display_title};
 
 /// Single-flight guard preventing duplicate concurrent AI briefing runs for the same day
 /// (e.g. startup prewarm colliding with user opening "今日细品").
-static INFLIGHT_AI: OnceLock<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>> =
+struct InflightEntry {
+    generation: u64,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+static INFLIGHT_GEN: AtomicU64 = AtomicU64::new(1);
+static INFLIGHT_AI: OnceLock<tokio::sync::Mutex<HashMap<String, InflightEntry>>> =
     OnceLock::new();
 
 struct InflightGuard {
     key: String,
+    generation: u64,
     notify: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
         let key = self.key.clone();
+        let generation = self.generation;
         let notify = self.notify.clone();
         if let Ok(mut map) = INFLIGHT_AI.get_or_init(Default::default).try_lock() {
-            map.remove(&key);
+            if map.get(&key).is_some_and(|e| e.generation == generation) {
+                map.remove(&key);
+            }
             notify.notify_waiters();
         } else {
             tokio::spawn(async move {
                 let mut map = INFLIGHT_AI.get_or_init(Default::default).lock().await;
-                map.remove(&key);
+                if map.get(&key).is_some_and(|e| e.generation == generation) {
+                    map.remove(&key);
+                }
                 notify.notify_waiters();
             });
         }
@@ -1337,38 +1350,60 @@ pub(crate) async fn load_briefing(
     // Single-flight deduplication for AI runs: if another task is already generating today's AI briefing,
     // wait for it to finish and reuse its cached output instead of running duplicate LLM calls.
     let _inflight_guard = if use_ai && !force {
-        let existing_notify = {
+        enum AcquireResult {
+            Leader(InflightGuard),
+            Wait(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
+        }
+        let acquired = {
             let mut map = INFLIGHT_AI.get_or_init(Default::default).lock().await;
-            if let Some(n) = map.get(&cache_key) {
-                Some(n.clone())
+            if let Some(entry) = map.get(&cache_key) {
+                let mut notified = Box::pin(entry.notify.clone().notified_owned());
+                notified.as_mut().enable();
+                AcquireResult::Wait(notified)
             } else {
-                let n = Arc::new(tokio::sync::Notify::new());
-                map.insert(cache_key.clone(), n.clone());
-                None
+                let generation = INFLIGHT_GEN.fetch_add(1, Ordering::Relaxed);
+                let notify = Arc::new(tokio::sync::Notify::new());
+                map.insert(
+                    cache_key.clone(),
+                    InflightEntry {
+                        generation,
+                        notify: notify.clone(),
+                    },
+                );
+                AcquireResult::Leader(InflightGuard {
+                    key: cache_key.clone(),
+                    generation,
+                    notify,
+                })
             }
         };
-        if let Some(notify) = existing_notify {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(36), notify.notified()).await;
-            let updated = state.rss_read().get_kv(&cache_key);
-            if let Some(cached) = cached_issue(updated.as_deref(), true) {
-                return cached_current_issue(
-                    state, &cache_key, updated.as_deref().unwrap_or_default(), cached, translate,
-                ).await;
+        match acquired {
+            AcquireResult::Leader(guard) => Some(guard),
+            AcquireResult::Wait(notified) => {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(36), notified).await;
+                let updated = state.rss_read().get_kv(&cache_key);
+                if let Some(cached) = cached_issue(updated.as_deref(), true) {
+                    return cached_current_issue(
+                        state, &cache_key, updated.as_deref().unwrap_or_default(), cached, translate,
+                    ).await;
+                }
+                // Re-acquire slot with a new generation if the prior run failed to produce AI output
+                let mut map = INFLIGHT_AI.get_or_init(Default::default).lock().await;
+                let generation = INFLIGHT_GEN.fetch_add(1, Ordering::Relaxed);
+                let notify = Arc::new(tokio::sync::Notify::new());
+                map.insert(
+                    cache_key.clone(),
+                    InflightEntry {
+                        generation,
+                        notify: notify.clone(),
+                    },
+                );
+                Some(InflightGuard {
+                    key: cache_key.clone(),
+                    generation,
+                    notify,
+                })
             }
-            // Re-acquire slot if the prior run failed to produce AI output
-            let mut map = INFLIGHT_AI.get_or_init(Default::default).lock().await;
-            let n = Arc::new(tokio::sync::Notify::new());
-            map.insert(cache_key.clone(), n.clone());
-            Some(InflightGuard {
-                key: cache_key.clone(),
-                notify: n,
-            })
-        } else {
-            let map = INFLIGHT_AI.get_or_init(Default::default).lock().await;
-            map.get(&cache_key).cloned().map(|n| InflightGuard {
-                key: cache_key.clone(),
-                notify: n,
-            })
         }
     } else {
         None
@@ -1384,7 +1419,7 @@ pub(crate) async fn load_briefing(
         let db = state.rss_read();
         let arts = db.briefing_articles(450)?;
         let hls = db.list_highlights_limit(150).unwrap_or_default();
-        let feeds = db.list_personal_feeds().map(|v| v.len()).unwrap_or(0);
+        let feeds = db.count_personal_feeds().unwrap_or(0);
         let mem = db.get_sip_settings().ai_memory_markdown;
         (arts, hls, feeds, mem)
     };

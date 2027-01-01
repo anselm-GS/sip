@@ -4,7 +4,7 @@
  * [POS]: 设置页和侧栏弹窗共用。排序不改变分组成员。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { Image, List, signal, Text, View } from "nsh";
+import { computed, Image, List, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { sipApi } from "../api/client";
@@ -23,8 +23,8 @@ import {
 } from "../store/appStore";
 import { bookServer } from "../store/bookStore";
 import {
+  buildFolderTreeIndex,
   flattenFoldersHierarchical,
-  getChildFolders,
   getFolderParent,
   getTopLevelFolders,
   hasChildFolders,
@@ -463,8 +463,9 @@ export function FeedGroups() {
     ];
     void Menu.popup(items);
   }
-  const flatList = () => flattenFoldersHierarchical(feedFolders(), folderParents());
-  const topList = () => getTopLevelFolders(feedFolders(), folderParents());
+  const folderTree = computed(() => buildFolderTreeIndex(feedFolders(), folderParents()));
+  const flatList = computed(() => folderTree().flattened);
+  const topList = computed(() => folderTree().topLevel);
   return <View class="gap-2.5">
     <If when={!!removing()} else={
       <View class="flex-row items-center gap-2">
@@ -517,11 +518,11 @@ export function FeedGroups() {
             (members()?.qiaomu.length || 0) +
             (members()?.shows.length || 0) +
             (members()?.obsidian.length || 0);
-          const siblings=()=>{
-            const p=entry().parent;
-            return p?getChildFolders(p,feedFolders(),folderParents()):topList();
+          const siblings = () => {
+            const p = entry().parent;
+            return p ? (folderTree().childrenByParent.get(p) ?? []) : topList();
           };
-          const sibIndex=()=>siblings().indexOf(name());
+          const sibIndex = () => folderTree().siblingIndexByName.get(name()) ?? -1;
           return <View class="flex-row items-center gap-2 border-b border-border"
             style={{height:41,paddingLeft:isChild()?20:0}}>
             <If when={isChild()}>

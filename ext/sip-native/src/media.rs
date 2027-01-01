@@ -810,7 +810,7 @@ pub fn resolve_episode_id(state: &SipState, episode_id: &str) -> Result<String> 
 }
 
 pub fn get_episode_detail(state: &SipState, episode_id: &str) -> Result<Value> {
-    let (mut episode, transcript, zh_lines, zh_engine, guide, deep_article, chat, show, previous, study, local_meta, is_favorite) = {
+    let (mut episode, transcript, zh_lines, zh_engine, guide, deep_article, chat, show, previous, study, local_meta, is_favorite, audio_ref_bytes) = {
         let conn = state.subcast.db.lock();
         let episode = db::get_episode_resolved(&conn, episode_id)?
             .ok_or_else(|| anyhow!("单集不存在：{episode_id}"))?;
@@ -840,7 +840,13 @@ pub fn get_episode_detail(state: &SipState, episode_id: &str) -> Result<Value> {
             [eid],
             |r| r.get(0),
         )?;
-        (episode, transcript, zh_lines, zh_engine, guide, deep_article, chat, show, previous, study, local_meta, is_favorite)
+        let audio_ref_bytes: Option<u64> = db::get_blob(&conn, eid, "audio-ref")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<subcast_core::align::AudioRef>(&raw).ok())
+            .map(|r| r.bytes)
+            .filter(|&b| b > 0);
+        (episode, transcript, zh_lines, zh_engine, guide, deep_article, chat, show, previous, study, local_meta, is_favorite, audio_ref_bytes)
     };
     if episode.origin == "local" || episode.guid.starts_with("local:") {
         if episode.video_id.is_none() {
@@ -856,7 +862,12 @@ pub fn get_episode_detail(state: &SipState, episode_id: &str) -> Result<Value> {
     }
     let mut study = study;
     if episode.video_id.is_none() {
-        if let Some(saved) = subcast_core::offline::find(&state.subcast.data, &episode.id) {
+        let local_audio = subcast_core::offline::find(&state.subcast.data, &episode.id).or_else(|| {
+            let expected = audio_ref_bytes?;
+            subcast_core::offline::cached(&state.subcast.data, &episode.id)
+                .filter(|c| c.bytes == expected)
+        });
+        if let Some(saved) = local_audio {
             study["audioPath"] = json!(saved.path);
         }
     }
@@ -2869,11 +2880,7 @@ fn query_episode_watch_summary(conn: &rusqlite::Connection, episode_id: &str) ->
         Some("unseen") => false,
         _ => dur > 0.0 && (progress >= dur * 0.95 || (dur > 300.0 && (dur - progress) <= 90.0)),
     };
-    let unplayed: i64 = db::list_shows(conn)?
-        .into_iter()
-        .find(|s| s.id == show_id)
-        .map(|s| s.unplayed)
-        .unwrap_or(0);
+    let unplayed: i64 = db::count_show_unplayed(conn, &show_id)?;
     Ok(json!({
         "ok": true,
         "episodeId": episode_id,

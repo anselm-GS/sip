@@ -959,7 +959,7 @@ pub fn scan_obsidian_source(state: &SipState, source_id: &str) -> Result<Value> 
 }
 
 pub fn scan_all_obsidian_sources(state: &SipState) -> Result<usize> {
-    let sources = state.rss_db.lock().list_obsidian_sources()?;
+    let sources = state.rss_db.lock().list_obsidian_source_roots()?;
     let mut total = 0usize;
     for s in sources {
         if !s.enabled {
@@ -979,7 +979,7 @@ pub fn refresh_allowed_vault_roots(state: &SipState) {
 
 pub fn start_or_refresh_watcher(state: Arc<SipState>) {
     refresh_allowed_vault_roots(&state);
-    let sources = state.rss_db.lock().list_obsidian_sources().unwrap_or_default();
+    let sources = state.rss_db.lock().list_obsidian_source_roots().unwrap_or_default();
     let enabled_sources: Vec<ObsidianSource> = sources
         .into_iter()
         .filter(|s| s.enabled && Path::new(&s.folder_path).is_dir())

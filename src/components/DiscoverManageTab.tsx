@@ -1,10 +1,10 @@
 /**
  * [INPUT]: appStore 提供三类来源与跳转。SubscriptionRemoveDialog 确认单条退订。
- * [OUTPUT]: DiscoverManageTab 合并筛选文件夹、订阅源和节目。零结果只提示一次。
+ * [OUTPUT]: DiscoverManageTab 合并筛选文件夹、订阅源和节目，并以单一虚拟化 List（viewport="parent"）渲染订阅源与音视频节目分组清单。零结果只提示一次。
  * [POS]: 探索发现的订阅清单。复用设置的目录编辑与退订保护。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { computed, Image, signal, Text, View } from "nsh";
+import { computed, Image, List, signal, Text, View } from "nsh";
 import {
   subscribedShows,
   obsidianSources,
@@ -12,6 +12,7 @@ import {
   personalFeeds,
   selectChannel,
 } from "../store/appStore";
+import type { MediaShow, PersonalFeed } from "../types";
 import { requestSubscriptionRemoval } from "./SubscriptionRemoveDialog";
 import { Headphones, Trash2, Tv } from "./Icons";
 import {
@@ -26,6 +27,31 @@ import { SipEmptyState } from "./SipEmptyState";
 import { SipButton } from "./SipButton";
 
 type Kind = "all" | "rss" | "media" | "local";
+
+type ManageHeaderRow = {
+  key: string;
+  kind: "header";
+  title: string;
+  spacerTop: boolean;
+};
+
+type ManageFeedRow = {
+  key: string;
+  kind: "feed";
+  feed: PersonalFeed;
+  isFirst: boolean;
+  isLast: boolean;
+};
+
+type ManageShowRow = {
+  key: string;
+  kind: "show";
+  show: MediaShow;
+  isFirst: boolean;
+  isLast: boolean;
+};
+
+type ManageListRow = ManageHeaderRow | ManageFeedRow | ManageShowRow;
 
 export function DiscoverManageTab(props: { browse: () => void }) {
   const filterQuery = signal("");
@@ -67,6 +93,52 @@ export function DiscoverManageTab(props: { browse: () => void }) {
   const hasShows = () => (kindFilter() === "all" || kindFilter() === "media") && filteredShows().length > 0;
   const hasFolders = () => (kindFilter() === "all" || kindFilter() === "local") && filteredFolders().length > 0;
   const total = computed(() => filteredFeeds().length + filteredShows().length + filteredFolders().length);
+  const manageRows = computed<ManageListRow[]>(() => {
+    const rows: ManageListRow[] = [];
+    const showFeeds = hasFeeds();
+    const showShows = hasShows();
+    if (showFeeds) {
+      const feeds = filteredFeeds();
+      rows.push({
+        key: "header:feeds",
+        kind: "header",
+        title: t("discover.filterFeeds"),
+        spacerTop: false,
+      });
+      const lastIdx = feeds.length - 1;
+      for (let i = 0; i < feeds.length; i++) {
+        const feed = feeds[i]!;
+        rows.push({
+          key: `feed:${feed.id}`,
+          kind: "feed",
+          feed,
+          isFirst: i === 0,
+          isLast: i === lastIdx,
+        });
+      }
+    }
+    if (showShows) {
+      const shows = filteredShows();
+      rows.push({
+        key: "header:shows",
+        kind: "header",
+        title: t("discover.filterShows"),
+        spacerTop: showFeeds,
+      });
+      const lastIdx = shows.length - 1;
+      for (let i = 0; i < shows.length; i++) {
+        const show = shows[i]!;
+        rows.push({
+          key: `show:${show.id}`,
+          kind: "show",
+          show,
+          isFirst: i === 0,
+          isLast: i === lastIdx,
+        });
+      }
+    }
+    return rows;
+  });
   const filters: [Kind, Parameters<typeof t>[0], () => number][] = [
     ["all", "discover.filterAll", total],
     ["rss", "discover.filterFeeds", () => filteredFeeds().length],
@@ -118,128 +190,153 @@ export function DiscoverManageTab(props: { browse: () => void }) {
       <If when={hasFolders()}>
         <SettingsObsidianSection compact sources={filteredFolders} />
       </If>
-      <If when={hasFeeds()}>
-        <View class="flex-col gap-2.5">
-          <DiscoverSectionHeader title={t("discover.filterFeeds")} />
-          <View class="rounded-xl border border-border bg-card overflow-hidden">
-            <Each of={filteredFeeds()}>
-              {(feed, idx) => (
-                <View
-                  class={`flex-row items-center justify-between gap-3 px-4 py-2.5 hover:bg-accent ${
-                    idx() > 0 ? "border-t border-border" : ""
-                  }`}
-                >
-                  <View
-                    onPress={() =>
-                      void selectChannel({
-                        mode: feed().feedKind === "social" ? "social" : "personal",
-                        feedId: feed().id,
-                        label: feed().title,
-                      })
-                    }
-                    role="button" accessibilityLabel={feed().title}
-                    style={{ cursor: "pointer" }}
-                    class="flex-1 min-w-0 flex-row items-center gap-3 overflow-hidden active:opacity-75"
-                  >
-                    <DiscoverMonogram
-                      name={feed().title}
-                      size={32}
-                      tone={feed().platform === "wechat" ? "wechat" : "auto"}
-                    />
-                    <View class="flex-1 min-w-0 flex-col gap-0.5 overflow-hidden">
-                      <View class="flex-row items-center gap-1.5 min-w-0">
-                        <Text class="line-clamp-1 text-[13.5px] font-medium text-foreground shrink">
-                          {feed().title}
-                        </Text>
-                        <If when={Boolean(feed().groupName)}>
-                          <View class="rounded-md bg-muted px-1.5 py-0.5" style={{ flexShrink: 0 }}>
-                            <Text class="text-[10px] text-muted-foreground">{feed().groupName}</Text>
-                          </View>
-                        </If>
-                      </View>
-                      <Text class="line-clamp-1 text-[11.5px] text-muted-foreground">
-                        {formatCleanHost(feed().url)}
-                      </Text>
-                    </View>
+      <If when={manageRows().length > 0}>
+        <List
+          testID="discover-manage-list"
+          viewport="parent"
+          each={manageRows()}
+          estimatedItemSize={54}
+          keyExtractor={(row) => row.key}
+        >
+          {(item) => (
+            <View>
+              <If when={item().kind === "header" ? (item() as ManageHeaderRow) : null}>
+                {(hdr) => (
+                  <View class={hdr().spacerTop ? "pt-5 pb-2.5" : "pb-2.5"}>
+                    <DiscoverSectionHeader title={hdr().title} />
                   </View>
-                  <SipButton testID={`discover-remove-feed-${feed().id}`}
-                    size="sm"
-                    variant="ghost"
-                    icon={Trash2}
-                    label={() => t("discover.removeShort")}
-                    onPress={() => requestSubscriptionRemoval({ kind: "feed", id: feed().id, title: feed().title })}
-                  />
-                </View>
-              )}
-            </Each>
-          </View>
-        </View>
-      </If>
-      <If when={hasShows()}>
-        <View class="flex-col gap-2.5">
-          <DiscoverSectionHeader title={t("discover.filterShows")} />
-          <View class="rounded-xl border border-border bg-card overflow-hidden">
-            <Each of={filteredShows()}>
-              {(show, idx) => (
-                <View
-                  class={`flex-row items-center justify-between gap-3 px-4 py-2.5 hover:bg-accent ${
-                    idx() > 0 ? "border-t border-border" : ""
-                  }`}
-                >
+                )}
+              </If>
+              <If when={item().kind === "feed" ? (item() as ManageFeedRow) : null}>
+                {(row) => (
                   <View
-                    onPress={() =>
-                      void selectChannel({
-                        mode: "media",
-                        showId: show().id,
-                        label: show().title,
-                      })
-                    }
-                    role="button" accessibilityLabel={show().title}
-                    style={{ cursor: "pointer" }}
-                    class="flex-1 min-w-0 flex-row items-center gap-3 overflow-hidden active:opacity-75"
+                    class={`flex-row items-center justify-between gap-3 px-4 py-2.5 bg-card border-x border-border hover:bg-accent ${
+                      row().isFirst ? "rounded-t-xl border-t" : "border-t"
+                    } ${row().isLast ? "rounded-b-xl border-b" : ""}`}
                   >
-                    <If
-                      when={Boolean(show().cover)}
-                      else={
-                        <DiscoverMonogram
-                          name={show().title}
-                          icon={
-                            show().kind === "youtube" || show().kind === "bilibili"
-                              ? Tv
-                              : Headphones
-                          }
-                          size={32}
-                          tone="neutral"
-                        />
+                    <View
+                      onPress={() =>
+                        void selectChannel({
+                          mode: row().feed.feedKind === "social" ? "social" : "personal",
+                          feedId: row().feed.id,
+                          label: row().feed.title,
+                        })
                       }
+                      role="button"
+                      accessibilityLabel={row().feed.title}
+                      style={{ cursor: "pointer" }}
+                      class="flex-1 min-w-0 flex-row items-center gap-3 overflow-hidden active:opacity-75"
                     >
-                      <Image
-                        src={show().cover!}
-                        class="rounded-lg bg-muted object-cover border border-border/60"
-                        style={{ width: 32, height: 32, flexShrink: 0 }}
+                      <DiscoverMonogram
+                        name={row().feed.title}
+                        size={32}
+                        tone={row().feed.platform === "wechat" ? "wechat" : "auto"}
                       />
-                    </If>
-                    <View class="flex-1 min-w-0 flex-col gap-0.5 overflow-hidden">
-                      <Text class="line-clamp-1 text-[13.5px] font-medium text-foreground">
-                        {show().title}
-                      </Text>
-                      <Text class="line-clamp-1 text-[11.5px] text-muted-foreground">
-                        {[show().author, formatCleanHost(show().feedUrl)].filter(Boolean).join(" · ")}
-                      </Text>
+                      <View class="flex-1 min-w-0 flex-col gap-0.5 overflow-hidden">
+                        <View class="flex-row items-center gap-1.5 min-w-0">
+                          <Text class="line-clamp-1 text-[13.5px] font-medium text-foreground shrink">
+                            {row().feed.title}
+                          </Text>
+                          <If when={Boolean(row().feed.groupName)}>
+                            <View class="rounded-md bg-muted px-1.5 py-0.5" style={{ flexShrink: 0 }}>
+                              <Text class="text-[10px] text-muted-foreground">{row().feed.groupName}</Text>
+                            </View>
+                          </If>
+                        </View>
+                        <Text class="line-clamp-1 text-[11.5px] text-muted-foreground">
+                          {formatCleanHost(row().feed.url)}
+                        </Text>
+                      </View>
                     </View>
+                    <SipButton
+                      testID={`discover-remove-feed-${row().feed.id}`}
+                      size="sm"
+                      variant="ghost"
+                      icon={Trash2}
+                      label={() => t("discover.removeShort")}
+                      onPress={() =>
+                        requestSubscriptionRemoval({
+                          kind: "feed",
+                          id: row().feed.id,
+                          title: row().feed.title,
+                        })
+                      }
+                    />
                   </View>
-                  <SipButton testID={`discover-remove-show-${show().id}`}
-                    size="sm"
-                    variant="ghost"
-                    icon={Trash2}
-                    label={() => t("discover.removeShort")}
-                    onPress={() => requestSubscriptionRemoval({ kind: "show", id: show().id, title: show().title })}
-                  />
-                </View>
-              )}
-            </Each>
-          </View>
-        </View>
+                )}
+              </If>
+              <If when={item().kind === "show" ? (item() as ManageShowRow) : null}>
+                {(row) => (
+                  <View
+                    class={`flex-row items-center justify-between gap-3 px-4 py-2.5 bg-card border-x border-border hover:bg-accent ${
+                      row().isFirst ? "rounded-t-xl border-t" : "border-t"
+                    } ${row().isLast ? "rounded-b-xl border-b" : ""}`}
+                  >
+                    <View
+                      onPress={() =>
+                        void selectChannel({
+                          mode: "media",
+                          showId: row().show.id,
+                          label: row().show.title,
+                        })
+                      }
+                      role="button"
+                      accessibilityLabel={row().show.title}
+                      style={{ cursor: "pointer" }}
+                      class="flex-1 min-w-0 flex-row items-center gap-3 overflow-hidden active:opacity-75"
+                    >
+                      <If
+                        when={Boolean(row().show.cover)}
+                        else={
+                          <DiscoverMonogram
+                            name={row().show.title}
+                            icon={
+                              row().show.kind === "youtube" || row().show.kind === "bilibili"
+                                ? Tv
+                                : Headphones
+                            }
+                            size={32}
+                            tone="neutral"
+                          />
+                        }
+                      >
+                        <Image
+                          src={row().show.cover!}
+                          class="rounded-lg bg-muted object-cover border border-border/60"
+                          style={{ width: 32, height: 32, flexShrink: 0 }}
+                        />
+                      </If>
+                      <View class="flex-1 min-w-0 flex-col gap-0.5 overflow-hidden">
+                        <Text class="line-clamp-1 text-[13.5px] font-medium text-foreground">
+                          {row().show.title}
+                        </Text>
+                        <Text class="line-clamp-1 text-[11.5px] text-muted-foreground">
+                          {[row().show.author, formatCleanHost(row().show.feedUrl)]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </Text>
+                      </View>
+                    </View>
+                    <SipButton
+                      testID={`discover-remove-show-${row().show.id}`}
+                      size="sm"
+                      variant="ghost"
+                      icon={Trash2}
+                      label={() => t("discover.removeShort")}
+                      onPress={() =>
+                        requestSubscriptionRemoval({
+                          kind: "show",
+                          id: row().show.id,
+                          title: row().show.title,
+                        })
+                      }
+                    />
+                  </View>
+                )}
+              </If>
+            </View>
+          )}
+        </List>
       </If>
     </View>
   );

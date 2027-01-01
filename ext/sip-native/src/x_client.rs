@@ -89,7 +89,7 @@ static SERIAL_PACE_LOCK: Lazy<tokio::sync::Mutex<Option<Instant>>> =
 /// `auth_token=...` lines, or a raw 40-char hex `auth_token`.
 pub fn parse_x_cookie(raw: &str) -> Option<ParsedXCookie> {
     let mut trimmed = raw.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cookie:") {
+    if trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("cookie:")) {
         trimmed = trimmed[7..].trim();
     }
     if trimmed.is_empty() {
@@ -754,7 +754,9 @@ fn render_draftjs_inline_html(
         }
         let b_start = utf16_offset_to_byte_idx(text, s);
         let b_end = utf16_offset_to_byte_idx(text, e);
-        let seg = &text[b_start..b_end];
+        let Some(seg) = text.get(b_start..b_end) else {
+            continue;
+        };
         if seg.is_empty() {
             continue;
         }
@@ -4214,5 +4216,15 @@ mod tests {
 
         stub.content_html = Some("<div class=\"x-article-body\"><p>完整长文</p></div>".into());
         assert!(!needs_x_article_hydration(&stub));
+    }
+
+    #[test]
+    fn parse_x_cookie_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(parse_x_cookie("你好啊世界测试"), None);
+        assert_eq!(parse_x_cookie("🎉🎊🎈🎁"), None);
+        let parsed = parse_x_cookie("Cookie: auth_token=0123456789abcdef0123456789; ct0=xyz")
+            .expect("valid cookie");
+        assert_eq!(parsed.auth_token, "0123456789abcdef0123456789");
+        assert_eq!(parsed.ct0.as_deref(), Some("xyz"));
     }
 }

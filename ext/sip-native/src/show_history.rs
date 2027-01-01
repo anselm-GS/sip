@@ -20,6 +20,7 @@ use subcast_core::{db, feeds, model::Episode, model::Show, qiaomu};
 const RSS_HISTORY_BLOB_KIND: &str = "rss-history-state";
 const QIAOMU_HISTORY_BLOB_KIND: &str = "qiaomu-history-state";
 const XYZ_HISTORY_BLOB_KIND: &str = "xyz-history-state";
+const YT_HISTORY_BLOB_KIND: &str = "yt-history-state";
 const FULL_LIST_CACHE_TTL: Duration = Duration::from_secs(300);
 const SHOW_HISTORY_MAX_TOTAL: usize = 10_000;
 
@@ -88,7 +89,7 @@ fn put_cached_full_list(show_id: &str, eps: Vec<Episode>) {
 
 /// Returns `(can_load_remote_history, remote_history_exhausted, total_episodes)` for any show.
 pub fn show_history_status(state: &SipState, show_id: &str) -> (bool, bool, i64) {
-    let (show_opt, total) = {
+    let (show_opt, total, yt_exhausted, paged_exhausted) = {
         let conn = state.subcast.db.lock();
         let show = db::get_show(&conn, show_id).ok().flatten();
         let total: i64 = conn
@@ -98,13 +99,30 @@ pub fn show_history_status(state: &SipState, show_id: &str) -> (bool, bool, i64)
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        (show, total)
+        let yt_ex = show
+            .as_ref()
+            .filter(|s| youtube::is_youtube_history_show(s))
+            .is_some_and(|_| {
+                db::get_blob(&conn, show_id, YT_HISTORY_BLOB_KIND)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<PagedHistoryState>(&s).ok())
+                    .is_some_and(|hs| hs.exhausted)
+            });
+        let paged_ex = show.as_ref().and_then(blob_kind_for).is_some_and(|bk| {
+            db::get_blob(&conn, show_id, bk)
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<PagedHistoryState>(&s).ok())
+                .is_some_and(|hs| hs.exhausted)
+        });
+        (show, total, yt_ex, paged_ex)
     };
     let Some(show) = show_opt else {
         return (false, false, total);
     };
     if youtube::is_youtube_history_show(&show) {
-        return youtube::show_history_status(state, show_id);
+        return (true, yt_exhausted, total);
     }
     if show.kind == "bilibili" {
         let (can, ex) = bilibili::history_status(state, show_id);
@@ -114,9 +132,8 @@ pub fn show_history_status(state: &SipState, show_id: &str) -> (bool, bool, i64)
         let (can, ex) = ted::history_status(state, show_id, &show);
         return (can, ex, total);
     }
-    if let Some(bk) = blob_kind_for(&show) {
-        let hs = load_paged_state(state, show_id, bk);
-        return (true, hs.exhausted, total);
+    if blob_kind_for(&show).is_some() {
+        return (true, paged_exhausted, total);
     }
     (false, false, total)
 }

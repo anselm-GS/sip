@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Pure string arrays and Record<string, string> child->parent maps (strictly 2 levels max).
- * [OUTPUT]: indexFolders 单次按原顺序建立父子索引。exports FlatFolderEntry, getFolderParent, getChildFolders, getTopLevelFolders, hasChildFolders, getFolderScopeNames, formatFolderPathLabel, flattenFoldersHierarchical, parseSlashFolderInput.
+ * [OUTPUT]: buildFolderTreeIndex 两趟线性构建并按 (folders, parents) WeakMap 缓存完整父子索引（topLevel/childrenByParent/parentByName/siblingIndexByName/hasChildrenSet/flattened）。indexFolders 作为兼容别名委托至 buildFolderTreeIndex。exports FolderTreeIndex, FlatFolderEntry, getFolderParent, buildFolderTreeIndex, indexFolders, getChildFolders, getTopLevelFolders, hasChildFolders, getFolderScopeNames, formatFolderPathLabel, flattenFoldersHierarchical, parseSlashFolderInput.
  * [POS]: Zero-dependency pure helper module for 2-level subscription folder hierarchy shared by appStore, sidebar, dialogs, and tests.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -11,34 +11,126 @@ export interface FlatFolderEntry {
   depth: 0 | 1;
 }
 
+export interface FolderTreeIndex {
+  topLevel: string[];
+  childrenByParent: Map<string, string[]>;
+  parentByName: Map<string, string>;
+  siblingIndexByName: Map<string, number>;
+  hasChildrenSet: Set<string>;
+  flattened: FlatFolderEntry[];
+  /** @deprecated Alias of `topLevel` kept for existing callers. */
+  tops: string[];
+  /** @deprecated Alias of `childrenByParent` kept for existing callers. */
+  children: Map<string, string[]>;
+}
+
+const treeIndexCache = new WeakMap<
+  readonly string[],
+  WeakMap<Record<string, string>, FolderTreeIndex>
+>();
+
+const hasOwn = Object.prototype.hasOwnProperty;
+
 /** Returns the valid top-level parent of a folder, or "" if top-level or invalid (prevents >2 levels / self-loops). */
 export function getFolderParent(name: string, parents: Record<string, string>): string {
   const clean = name.trim();
   if (!clean) return "";
-  const p = typeof parents[clean] === "string" ? parents[clean]!.trim() : "";
+  const rawP = hasOwn.call(parents, clean) ? parents[clean] : undefined;
+  const p = typeof rawP === "string" ? rawP.trim() : "";
   if (!p || p === clean) return "";
   // Enforce 2-level cap: if parent itself has a parent, ignore link
-  const grandParent = typeof parents[p] === "string" ? parents[p]!.trim() : "";
+  const rawGp = hasOwn.call(parents, p) ? parents[p] : undefined;
+  const grandParent = typeof rawGp === "string" ? rawGp.trim() : "";
   if (grandParent && grandParent !== p) return "";
   return p;
 }
 
-// 子分组可先于父分组出现。只按完整名单判断父分组是否存在。
-export function indexFolders(folders: string[], parents: Record<string, string>) {
-  const known = new Set(folders);
-  const tops: string[] = [];
-  const children = new Map<string, string[]>();
+/**
+ * Builds (and caches by `(folders, parents)` reference identity) a complete 2-level folder index
+ * in two linear O(N) passes. Handles children appearing before parents, duplicates, orphans, and
+ * prototype property names safely.
+ */
+export function buildFolderTreeIndex(
+  folders: string[],
+  parents: Record<string, string>
+): FolderTreeIndex {
+  let byParents = treeIndexCache.get(folders);
+  const cached = byParents?.get(parents);
+  if (cached) return cached;
+
+  // Pass 1: classify top-level vs child folders and populate parent/children maps
+  const known = new Set<string>(folders);
+  const topLevel: string[] = [];
+  const childrenByParent = new Map<string, string[]>();
+  const parentByName = new Map<string, string>();
+  const hasChildrenSet = new Set<string>();
+
   for (const name of folders) {
     const parent = getFolderParent(name, parents);
     if (!parent || !known.has(parent)) {
-      tops.push(name);
+      topLevel.push(name);
+      parentByName.set(name, "");
       continue;
     }
-    const group = children.get(parent);
+    parentByName.set(name, parent);
+    hasChildrenSet.add(parent);
+    const group = childrenByParent.get(parent);
     if (group) group.push(name);
-    else children.set(parent, [name]);
+    else childrenByParent.set(parent, [name]);
   }
-  return { tops, children };
+
+  // Pass 2: compute sibling indices and flattened 2-level order
+  const siblingIndexByName = new Map<string, number>();
+  const flattened: FlatFolderEntry[] = [];
+  const visited = new Set<string>();
+
+  for (let i = 0; i < topLevel.length; i++) {
+    const top = topLevel[i]!;
+    if (!siblingIndexByName.has(top)) siblingIndexByName.set(top, i);
+    if (visited.has(top)) continue;
+    visited.add(top);
+    flattened.push({ name: top, parent: "", depth: 0 });
+    const children = childrenByParent.get(top);
+    if (!children) continue;
+    for (let j = 0; j < children.length; j++) {
+      const child = children[j]!;
+      if (!siblingIndexByName.has(child)) siblingIndexByName.set(child, j);
+      if (visited.has(child)) continue;
+      visited.add(child);
+      flattened.push({ name: child, parent: top, depth: 1 });
+    }
+  }
+
+  // Safety net: ensure no folder is ever dropped even if input map is malformed
+  for (const f of folders) {
+    if (!visited.has(f)) {
+      visited.add(f);
+      flattened.push({ name: f, parent: "", depth: 0 });
+    }
+  }
+
+  const index: FolderTreeIndex = {
+    topLevel,
+    childrenByParent,
+    parentByName,
+    siblingIndexByName,
+    hasChildrenSet,
+    flattened,
+    tops: topLevel,
+    children: childrenByParent,
+  };
+
+  if (!byParents) {
+    byParents = new WeakMap();
+    treeIndexCache.set(folders, byParents);
+  }
+  byParents.set(parents, index);
+  return index;
+}
+
+// 子分组可先于父分组出现。只按完整名单判断父分组是否存在。
+export function indexFolders(folders: string[], parents: Record<string, string>) {
+  return buildFolderTreeIndex(folders, parents);
 }
 
 /** Returns direct child folder names for a given top-level parent, preserving `folders` order. */
@@ -49,8 +141,7 @@ export function getChildFolders(
 ): string[] {
   const p = parent.trim();
   if (!p) return [];
-  if (!folders.includes(p)) return [];
-  return folders.filter((f) => f !== p && getFolderParent(f, parents) === p);
+  return buildFolderTreeIndex(folders, parents).childrenByParent.get(p) ?? [];
 }
 
 /** Returns top-level folders (folders without an existing valid parent), preserving `folders` order. */
@@ -58,11 +149,7 @@ export function getTopLevelFolders(
   folders: string[],
   parents: Record<string, string>
 ): string[] {
-  const validSet = new Set(folders);
-  return folders.filter((f) => {
-    const p = getFolderParent(f, parents);
-    return !p || !validSet.has(p);
-  });
+  return buildFolderTreeIndex(folders, parents).topLevel;
 }
 
 export function hasChildFolders(
@@ -70,7 +157,9 @@ export function hasChildFolders(
   folders: string[],
   parents: Record<string, string>
 ): boolean {
-  return getChildFolders(name, folders, parents).length > 0;
+  const clean = name.trim();
+  if (!clean) return false;
+  return buildFolderTreeIndex(folders, parents).hasChildrenSet.has(clean);
 }
 
 /** Returns `[name, ...children]` for parent-level aggregation across articles, episodes, unread counts, and mark-all-read. */
@@ -81,8 +170,8 @@ export function getFolderScopeNames(
 ): string[] {
   const clean = name.trim();
   if (!clean) return [];
-  const children = getChildFolders(clean, folders, parents);
-  return [clean, ...children];
+  const children = buildFolderTreeIndex(folders, parents).childrenByParent.get(clean);
+  return children && children.length > 0 ? [clean, ...children] : [clean];
 }
 
 /** Formats a folder label as `父 / 子` when nested, or `name` otherwise. */
@@ -101,27 +190,7 @@ export function flattenFoldersHierarchical(
   folders: string[],
   parents: Record<string, string>
 ): FlatFolderEntry[] {
-  const { tops, children } = indexFolders(folders, parents);
-  const out: FlatFolderEntry[] = [];
-  const visited = new Set<string>();
-  for (const top of tops) {
-    if (visited.has(top)) continue;
-    visited.add(top);
-    out.push({ name: top, parent: "", depth: 0 });
-    for (const child of children.get(top) ?? []) {
-      if (visited.has(child)) continue;
-      visited.add(child);
-      out.push({ name: child, parent: top, depth: 1 });
-    }
-  }
-  // Safety net: ensure no folder is ever dropped even if input map is malformed
-  for (const f of folders) {
-    if (!visited.has(f)) {
-      visited.add(f);
-      out.push({ name: f, parent: "", depth: 0 });
-    }
-  }
-  return out;
+  return buildFolderTreeIndex(folders, parents).flattened;
 }
 
 /**

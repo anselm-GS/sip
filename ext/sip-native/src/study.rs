@@ -301,13 +301,10 @@ pub async fn action(state: &SipState, p: &Value) -> Result<Value> {
                 .video_id
                 .as_deref()
                 .is_some_and(|v| crate::ted::strip_ted_video_id(v).is_some());
-            if is_ted {
-                if let Some(vid) = ep.video_id.as_deref() {
-                    let _ = crate::ted::ensure_local_audio(state, id, vid).await?;
-                }
-            }
             let r = if is_ted {
-                ops::align_audio(ctx, id, false, None, p["at"].as_f64(), &NoopSink).await?
+                let vid = ep.video_id.as_deref().context("缺少 TED 视频 ID")?;
+                let local = crate::ted::ensure_local_audio(state, id, vid).await?;
+                ops::align_local_audio_file(ctx, id, &local, p["at"].as_f64(), &NoopSink).await?
             } else {
                 ops::auto_align_episode(ctx, id, p["at"].as_f64(), false, &NoopSink).await?
             };
@@ -391,15 +388,15 @@ pub async fn action(state: &SipState, p: &Value) -> Result<Value> {
                 .as_deref()
                 .is_some_and(|v| crate::ted::strip_ted_video_id(v).is_some());
             let r = if is_ted {
-                if let Some(vid) = ep.video_id.as_deref() {
-                    let _ = crate::ted::ensure_local_audio(state, id, vid).await?;
-                }
-                ops::align_audio(ctx, id, true, None, p["at"].as_f64(), &NoopSink).await?
+                let vid = ep.video_id.as_deref().context("缺少 TED 视频 ID")?;
+                let local = crate::ted::ensure_local_audio(state, id, vid).await?;
+                ops::align_local_audio_file(ctx, id, &local, p["at"].as_f64(), &NoopSink).await?
             } else {
                 ops::auto_align_episode(ctx, id, p["at"].as_f64(), true, &NoopSink).await?
             };
+            let verified = r.status == "aligned" || (r.status == "same" && r.verified);
             ensure!(
-                matches!(r.status, "same" | "aligned"),
+                verified,
                 "无法自动校准，请点「边播边点」对齐当前句"
             );
             let conn = ctx.db.lock();
@@ -414,7 +411,9 @@ pub async fn action(state: &SipState, p: &Value) -> Result<Value> {
                 db::delete_blob(&conn, id, k)?;
             }
             db::set_blob(&conn, id, "tmap-rev", &rev)?;
-            db::delete_blob(&conn, id, "sip-offset")?;
+            if verified {
+                db::delete_blob(&conn, id, "sip-offset")?;
+            }
         }
         "reset" => {
             let conn = ctx.db.lock();

@@ -169,9 +169,9 @@
   },
   "release0518": {
     "discover": "Redesigned Discover home with editorial artwork, WeRead/Hacker Books/public-domain shelves (500 HD book covers and detail dialogs with cross-library search), full interview archives, and cached blog favicons.",
-    "memory": "Added local dual-track Memory & Index vector engine for semantic search across articles, highlights, and books with contrast radar, real download progress, resume support, and lower memory usage.",
+    "memory": "Added local dual-track Memory & Index vector engine (semantic search, contrast radar, and resumable downloads), faster opening for 2,000+ subscriptions, and bounded deck/cache memory usage.",
     "luminaries": "Luminaries now integrates cloud-sharded dossiers, Wikidata disambiguation, and bilingual book search for faster and more accurate enrichment.",
-    "readerMenu": "Redesigned reader link popover and grouped text selection menu for faster highlighting, translation, companion chat, and copying.",
+    "readerMenu": "Redesigned reader link popover and grouped text selection menu, with tighter subtitle sync, PDF stability, and WeRead upload recovery.",
     "ttsVoice": "Refreshed TTS voice picker with grouped cloud/local lists, whole-row audition, one-tap engine switching, and improved offline prefetching."
   },
   "release0517": {

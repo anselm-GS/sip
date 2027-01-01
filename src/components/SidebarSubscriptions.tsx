@@ -584,9 +584,11 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
     | { type: "hn"; key: string };
 
   const resolvedPinnedItems = computed<ResolvedPinnedItem[]>(() => {
+    const keys = pinnedKeys();
+    if (keys.length === 0) return [];
     const out: ResolvedPinnedItem[] = [];
     const byKey = allMembersByKey();
-    for (const key of pinnedKeys()) {
+    for (const key of keys) {
       if (key === PIN_HN_KEY) {
         if (isSidebarModuleVisible(sipSettings(), "hn")) {
           out.push({ type: "hn", key });
@@ -1309,14 +1311,15 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
     }
   }
 
-  function isMemberActive(m: SidebarMember): boolean {
+  const activeMemberSubKey = computed<string>(() => {
     const ch = activeChannel();
-    if (m.kind === "qiaomu") return ch.mode === "qiaomu" && ch.sourceId === m.id;
-    if (m.kind === "rss") return ch.mode === "personal" && ch.feedId === m.id;
-    if (m.kind === "social") return ch.mode === "social" && ch.feedId === m.id;
-    if (m.kind === "show") return ch.mode === "media" && ch.showId === m.id;
-    return ch.mode === "obsidian" && ch.sourceId === m.id;
-  }
+    if (ch.mode === "qiaomu" && ch.sourceId) return makeSubKey("qiaomu", ch.sourceId);
+    if (ch.mode === "personal" && ch.feedId) return makeSubKey("rss", ch.feedId);
+    if (ch.mode === "social" && ch.feedId) return makeSubKey("social", ch.feedId);
+    if (ch.mode === "media" && ch.showId) return makeSubKey("show", ch.showId);
+    if (ch.mode === "obsidian" && ch.sourceId) return makeSubKey("obsidian", ch.sourceId);
+    return "";
+  });
 
   function memberKubaiIcon(m: SidebarMember): KubaiIconName {
     if (m.kind === "qiaomu" && m.rawQiaomu) return dividerKubaiIcon(m.rawQiaomu.divider);
@@ -1361,6 +1364,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
     testID?: string;
   }) {
     const m = () => p.member;
+    const isActive = () => activeMemberSubKey() === m().subKey;
     const isDragged = () => {
       const d = activeDrag();
       return d?.dragKind === "sub" && d.subKey === m().subKey;
@@ -1416,7 +1420,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
         <View
           testID={p.testID ?? `sidebar-member-${m().subKey}`}
           accessibilityLabel={m().title}
-          accessibilityState={{ selected: isMemberActive(m()) }}
+          accessibilityState={{ selected: isActive() }}
           ref={rowRef}
           {...dragHandlers}
           onMouseEnter={() => rowHovered.set(true)}
@@ -1445,7 +1449,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
               : undefined,
           }}
           class={
-            isMemberActive(m())
+            isActive()
               ? "flex-row items-center justify-between gap-1.5 rounded-lg bg-sip-dot/[0.065] dark:bg-sip-dot/[0.13] border border-transparent pr-2 py-[2.5px]"
               : "flex-row items-center justify-between gap-1.5 rounded-lg border border-transparent pr-2 py-[2.5px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06] active:bg-black/[0.08] dark:active:bg-white/[0.12]"
           }
@@ -1458,7 +1462,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
                   <KubaiIcon
                     name={memberKubaiIcon(m())}
                     size={14}
-                    active={() => isMemberActive(m()) || isClipArrival()}
+                    active={() => isActive() || isClipArrival()}
                     hovered={rowHovered}
                   />
                 </View>
@@ -1468,7 +1472,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
             </If>
             <Text
               class={
-                isMemberActive(m()) || isClipArrival()
+                isActive() || isClipArrival()
                   ? "line-clamp-1 text-[12.5px] leading-[18px] font-medium text-foreground flex-1 min-w-0"
                   : "line-clamp-1 text-[12.5px] leading-[18px] font-normal text-muted-foreground flex-1 min-w-0"
               }

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 当前窗口、节目时间轴和播放器动作。
- * [OUTPUT]: 新句开始即结束前句的停留。转发文稿搜索。索引字幕结束时间。注册唯一的播放器快捷键接收方，统一处理全屏、退出和画面点按。
+ * [OUTPUT]: 新句开始即结束前句的停留。转发文稿搜索。索引字幕结束时间（乱序字幕预建 start 排序索引与 maxEnd 前缀最大值，O(log N) 检索并保持最早下标优先）。注册唯一的播放器快捷键接收方，统一处理全屏、退出和画面点按。
  * [POS]: SipShell 先判断焦点和弹窗。MediaWorkspace 挂载期间才响应。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -67,22 +67,62 @@ export function mediaSurface(handle:(action:PlayerAction)=>void, playing:()=>boo
   return {fullscreen,press,cancelClick,wake,visible,interacting};
 }
 
-// 按结束时间二分，保留重叠时先出现的句子。乱序字幕沿用逐条判断。
+// 按结束时间二分，保留重叠时先出现的句子。乱序字幕预建 start 排序索引与前缀 maxEnd，保持 O(log N) 检索及最早下标优先。
 export function subtitleAt(lines: readonly {start:number;end:number}[]) {
+  const n = lines.length;
+  if (n === 0) return () => -1;
   const ordered=lines.every((line,i)=>!i || (line.start>=lines[i-1].start && line.end>=lines[i-1].end));
-  return (time:number)=>{
-    if (!ordered) {
-      const active = lines.findIndex(l => l.start <= time && time < l.end);
-      return active >= 0 ? active : lines.findIndex(l => l.start <= time && time <= l.end + 0.35);
+  if (!ordered) {
+    const order = Array.from({ length: n }, (_, i) => i).sort(
+      (a, b) => lines[a].start - lines[b].start || a - b,
+    );
+    const starts = new Float64Array(n);
+    const maxEnds = new Float64Array(n);
+    let maxEnd = -Infinity;
+    for (let k = 0; k < n; k++) {
+      const line = lines[order[k]];
+      starts[k] = line.start;
+      if (line.end > maxEnd) maxEnd = line.end;
+      maxEnds[k] = maxEnd;
     }
-    let lo=0,hi=lines.length;
+    return (time: number) => {
+      let lo = 0, hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (maxEnds[mid] + 0.35 < time) lo = mid + 1;
+        else hi = mid;
+      }
+      let slo = lo, shi = n;
+      while (slo < shi) {
+        const mid = (slo + shi) >>> 1;
+        if (starts[mid] <= time) slo = mid + 1;
+        else shi = mid;
+      }
+      let bestActive = n;
+      let bestGrace = n;
+      for (let k = lo; k < slo; k++) {
+        const idx = order[k];
+        const line = lines[idx];
+        if (line.start <= time) {
+          if (time < line.end) {
+            if (idx < bestActive) bestActive = idx;
+          } else if (bestActive === n && time <= line.end + 0.35) {
+            if (idx < bestGrace) bestGrace = idx;
+          }
+        }
+      }
+      return bestActive < n ? bestActive : bestGrace < n ? bestGrace : -1;
+    };
+  }
+  return (time:number)=>{
+    let lo=0,hi=n;
     while(lo<hi){
       const mid=(lo+hi)>>>1;
       if(lines[mid].end+0.35<time)lo=mid+1;
       else hi=mid;
     }
     // 只在空隙保留末句。点下一句开头时不能被上一句的 350ms 余量拦住。
-    while (lo + 1 < lines.length && lines[lo].end <= time && lines[lo + 1].start <= time) lo++;
-    return lo<lines.length && lines[lo].start<=time ? lo : -1;
+    while (lo + 1 < n && lines[lo].end <= time && lines[lo + 1].start <= time) lo++;
+    return lo<n && lines[lo].start<=time ? lo : -1;
   };
 }

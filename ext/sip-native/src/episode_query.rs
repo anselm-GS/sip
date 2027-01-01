@@ -131,35 +131,39 @@ pub(super) fn list(state: &SipState, query: EpisodeQuery) -> Result<Value> {
         .trim()
         .to_lowercase();
     let aliases = (!term.is_empty()).then(|| state.rss_read().get_media_show_names());
+    // 只在读取快照时持有 subcast.db 锁，避免 CPU 密集的模糊匹配阻塞其他数据库读写。
+    let matches = if let Some(names) = aliases {
+        let titles = {
+            let conn = state.subcast.db.lock();
+            state.media_titles.load(&conn)?
+        };
+        let mut result = HashMap::new();
+        for ep in titles.iter() {
+            let alias = names
+                .get(&ep.show_id)
+                .map(String::as_str)
+                .unwrap_or_default();
+            let label = if ep.title.to_lowercase().contains(&term)
+                || ep.show_title.to_lowercase().contains(&term)
+            {
+                MatchLabel::Original
+            } else if let Some(translated) =
+                ep.translated.as_ref().filter(|_| ep.folded.contains(&term))
+            {
+                MatchLabel::Translation(translated.clone())
+            } else if alias.to_lowercase().contains(&term) {
+                MatchLabel::Channel(alias.to_owned())
+            } else {
+                continue;
+            };
+            result.insert(ep.id.clone(), label);
+        }
+        Some(result)
+    } else {
+        None
+    };
     let mut page = {
         let conn = state.subcast.db.lock();
-        let matches = if let Some(names) = aliases {
-            let titles = state.media_titles.load(&conn)?;
-            let mut result = HashMap::new();
-            for ep in titles.iter() {
-                let alias = names
-                    .get(&ep.show_id)
-                    .map(String::as_str)
-                    .unwrap_or_default();
-                let label = if ep.title.to_lowercase().contains(&term)
-                    || ep.show_title.to_lowercase().contains(&term)
-                {
-                    MatchLabel::Original
-                } else if let Some(translated) =
-                    ep.translated.as_ref().filter(|_| ep.folded.contains(&term))
-                {
-                    MatchLabel::Translation(translated.clone())
-                } else if alias.to_lowercase().contains(&term) {
-                    MatchLabel::Channel(alias.to_owned())
-                } else {
-                    continue;
-                };
-                result.insert(ep.id.clone(), label);
-            }
-            Some(result)
-        } else {
-            None
-        };
         page_from_db(&conn, &query, matches.as_ref())?
     };
     if let Some(sid) = query.source().0.filter(|_| !query.only_favorites) {

@@ -1,6 +1,6 @@
 /**
- * [INPUT]: depends on nsh primitives (cleanup, effect, Each, If, signal, Text, View), sipApi shadow endpoints, shadowing utils, shadowMode/shadowPauseSec/shadowTimerMode signals, Icons, SipButton, SipArt (SipSpinner)
- * [OUTPUT]: exports ShadowingBar, shadowSubMode, shadowPauseSec, shadowListening, shadowScoredWords, and pause synchronization helpers
+ * [INPUT]: depends on nsh primitives (cleanup, effect, Each, If, signal, Text, View), sipApi shadow endpoints, shadowing utils, shadowMode/shadowTriggerSignal/shadowPauseSec signals, Icons, SipButton, SipArt (SipSpinner)
+ * [OUTPUT]: exports ShadowingBar (freezes target sentence from shadowTriggerSignal across scoring, display, replay, and next actions), shadowSubMode, shadowPauseSec
  * [POS]: Inline shadowing coaching bar mounted inside MediaTranscriptBody when shadowMode() is active (local + cloud DeepSeek/Doubao/OpenAI ASR scoring + smart timed pause)
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -26,14 +26,58 @@ import { SipButton } from "./SipButton";
 export const shadowSubMode = signal<"score" | "timed">("score");
 export const shadowPauseSec = signal<number>(0); // 0 = smart adaptive
 
+export interface ShadowLatchedTarget {
+  idx: number;
+  text: string;
+  duration: number;
+  start?: number;
+  end?: number;
+  episodeId?: string;
+}
+
+export function resolveShadowNextTarget(
+  latched: ShadowLatchedTarget | null,
+  liveIdx: number,
+  totalSegments: number,
+): { nextIdx: number | null; finished: boolean } {
+  const baseIdx = latched ? latched.idx : Math.max(0, liveIdx);
+  const nextIdx = baseIdx + 1;
+  if (totalSegments <= 0 || nextIdx >= totalSegments) {
+    return { nextIdx: null, finished: true };
+  }
+  return { nextIdx, finished: false };
+}
+
+export function latchShadowTrigger(
+  trig: { idx: number; text: string; duration: number; nonce: number; start?: number; end?: number; episodeId?: string } | null | undefined,
+  episodeId: string | undefined,
+  lastNonce: number,
+): { target: ShadowLatchedTarget; nonce: number } | null {
+  if (!trig || trig.nonce === lastNonce) return null;
+  if (trig.episodeId && episodeId && trig.episodeId !== episodeId) return null;
+  return {
+    nonce: trig.nonce,
+    target: {
+      idx: trig.idx,
+      text: trig.text,
+      duration: trig.duration,
+      start: trig.start,
+      end: trig.end,
+      episodeId: trig.episodeId ?? episodeId,
+    },
+  };
+}
+
 export function ShadowingBar(props: {
   activeText: () => string;
   activeDuration: () => number;
   activeIndex: () => number;
-  onReplaySentence: () => void;
-  onNextSentence: () => void;
+  episodeId?: () => string;
+  onReplaySentence: (target?: ShadowLatchedTarget) => void;
+  onNextSentence: (target?: ShadowLatchedTarget) => void;
 }) {
   const status = signal<ShadowStatus>({ kind: "none" });
+  const latchedTarget = signal<ShadowLatchedTarget | null>(null);
   const micOpen = signal(false);
   const micError = signal("");
   const level = signal(0);
@@ -54,6 +98,9 @@ export function ShadowingBar(props: {
   let heardSinceClear = false;
   let speechFrames = 0;
   let lastTriggerNonce = 0;
+  let lastEpisodeId = "";
+
+  const targetText = () => (latchedTarget()?.text ?? props.activeText()).trim();
 
   const stopTimers = () => {
     if (levelTimer) {
@@ -99,11 +146,13 @@ export function ShadowingBar(props: {
 
   const runHear = async () => {
     if (hearing()) return;
-    const target = props.activeText().trim();
+    const target = targetText();
     if (!target) return;
+    const reqNonce = lastTriggerNonce;
     hearing.set(true);
     try {
       const res = await sipApi.shadowHear(asrModel(), "en");
+      if (!shadowMode() || reqNonce !== lastTriggerNonce) return;
       const hits = compareShadowWords(target, res.text || "");
       words.set(hits);
       const stats = shadowWordStats(hits);
@@ -193,8 +242,22 @@ export function ShadowingBar(props: {
   };
 
   effect(() => {
+    const epId = props.episodeId?.() ?? "";
+    if (epId !== lastEpisodeId) {
+      lastEpisodeId = epId;
+      stopTimers();
+      latchedTarget.set(null);
+      words.set(null);
+      lastPct.set(null);
+      bestRatio.set(null);
+      phase.set("playing");
+    }
+  });
+
+  effect(() => {
     if (!shadowMode()) {
       stopMic();
+      latchedTarget.set(null);
       phase.set("playing");
       words.set(null);
       bestRatio.set(null);
@@ -210,7 +273,16 @@ export function ShadowingBar(props: {
   effect(() => {
     const trig = shadowTriggerSignal();
     if (!trig || trig.nonce === lastTriggerNonce || !shadowMode()) return;
-    lastTriggerNonce = trig.nonce;
+    const epId = props.episodeId?.();
+    const latched = latchShadowTrigger(
+      trig as { idx: number; text: string; duration: number; nonce: number; start?: number; end?: number; episodeId?: string },
+      epId,
+      lastTriggerNonce,
+    );
+    if (!latched) return;
+    lastTriggerNonce = latched.nonce;
+    const frozen = latched.target;
+    latchedTarget.set(frozen);
     // Commit previous sentence's best score into session summary.
     const prevBest = bestRatio();
     if (prevBest !== null) {
@@ -229,7 +301,7 @@ export function ShadowingBar(props: {
       void sipApi.shadowClear().catch(() => {});
       if (!micOpen()) void startMicLoop();
     } else {
-      startTimedCountdown(trig.duration);
+      startTimedCountdown(frozen.duration);
     }
   });
 
@@ -246,15 +318,18 @@ export function ShadowingBar(props: {
 
   const retrySentence = () => {
     stopTimers();
+    const frozen = latchedTarget() ?? undefined;
     words.set(null);
     lastPct.set(null);
     phase.set("playing");
     void sipApi.shadowClear().catch(() => {});
-    props.onReplaySentence();
+    props.onReplaySentence(frozen);
   };
 
   const advanceSentence = () => {
     stopTimers();
+    const frozen = latchedTarget() ?? undefined;
+    latchedTarget.set(null);
     const prevBest = bestRatio();
     if (prevBest !== null) {
       saidCount.update((n) => n + 1);
@@ -264,7 +339,7 @@ export function ShadowingBar(props: {
     words.set(null);
     lastPct.set(null);
     phase.set("playing");
-    props.onNextSentence();
+    props.onNextSentence(frozen);
   };
 
   return (
@@ -327,6 +402,16 @@ export function ShadowingBar(props: {
             </Text>
           </If>
         </View>
+
+        {/* Frozen target preview when triggered at a sentence boundary */}
+        <If when={Boolean(latchedTarget()?.text) && !words()?.length}>
+          <Text
+            testID="shadowing-target"
+            class="text-[12px] leading-snug text-foreground/90 rounded-lg bg-muted/45 px-2.5 py-1.5"
+          >
+            {latchedTarget()?.text ?? ""}
+          </Text>
+        </If>
 
         {/* Scoring Mode Panel */}
         <If when={shadowSubMode() === "score"}>

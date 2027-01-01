@@ -125,6 +125,18 @@ static BESTBLOGS_WECHAT: Lazy<Vec<BestBlogsWechatRow>> = Lazy::new(|| {
     serde_json::from_str::<Vec<BestBlogsWechatRow>>(raw).unwrap_or_default()
 });
 
+static BESTBLOGS_WECHAT_BY_NAME: Lazy<std::collections::HashMap<String, &'static BestBlogsWechatRow>> =
+    Lazy::new(|| {
+        let mut map = std::collections::HashMap::with_capacity(BESTBLOGS_WECHAT.len());
+        for row in BESTBLOGS_WECHAT.iter() {
+            let key = norm_wechat_name(&row.name);
+            if !key.is_empty() {
+                map.entry(key).or_insert(row);
+            }
+        }
+        map
+    });
+
 static QIAOMU_SOURCE_DESCRIPTIONS: Lazy<std::collections::HashMap<String, String>> = Lazy::new(|| {
     let raw = include_str!("../assets/qiaomu-source-descriptions.json");
     serde_json::from_str::<std::collections::HashMap<String, String>>(raw).unwrap_or_default()
@@ -147,16 +159,10 @@ pub fn lookup_qiaomu_source_description(id: &str, name: &str) -> String {
             return trimmed.to_string();
         }
     }
-    let target = norm_wechat_name(name);
-    if !target.is_empty() {
-        if let Some(row) = BESTBLOGS_WECHAT
-            .iter()
-            .find(|r| norm_wechat_name(&r.name) == target)
-        {
-            let trimmed = row.description.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
+    if let Some(row) = wechat_by_name(name) {
+        let trimmed = row.description.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
     }
     String::new()
@@ -174,9 +180,7 @@ fn wechat_by_name(name: &str) -> Option<&'static BestBlogsWechatRow> {
     if target.is_empty() {
         return None;
     }
-    BESTBLOGS_WECHAT
-        .iter()
-        .find(|row| norm_wechat_name(&row.name) == target)
+    BESTBLOGS_WECHAT_BY_NAME.get(&target).copied()
 }
 
 pub fn lookup_bestblogs_wechat_by_name(name: &str) -> Option<(String, String)> {

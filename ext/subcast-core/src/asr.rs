@@ -2703,6 +2703,42 @@ pub fn cohere_parallelism() -> usize {
     }
 }
 
+const CHILD_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Waits for a subprocess to exit after closing stdout/stderr, respecting cancellation and a 30s exit deadline.
+async fn wait_child_guarded(
+    child: &mut tokio::process::Child,
+    cancel: &AtomicBool,
+) -> Result<std::process::ExitStatus> {
+    enum Outcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        Cancelled,
+        TimedOut,
+    }
+    let outcome = tokio::select! {
+        status = child.wait() => Outcome::Exited(status),
+        _ = async {
+            while !cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        } => Outcome::Cancelled,
+        _ = tokio::time::sleep(CHILD_EXIT_TIMEOUT) => Outcome::TimedOut,
+    };
+    match outcome {
+        Outcome::Exited(res) => res.map_err(Into::into),
+        Outcome::Cancelled => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(anyhow!("已取消"))
+        }
+        Outcome::TimedOut => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(anyhow!("识别进程退出超时")) // i18n-ignore
+        }
+    }
+}
+
 /// One CrispASR run over a WAV: its JSON output (full JSON, with word times, when `aligner` is given).
 #[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) async fn crispasr_json(bin: &Path, model: &Path, wav: &Path, language: &str, ctx: &AsrContext, aligner: Option<&Path>, cancel: &AtomicBool, on_progress: &mut impl FnMut(f64)) -> Result<serde_json::Value> {
@@ -2770,7 +2806,7 @@ async fn crispasr_json_with_threads(bin: &Path, model: &Path, wav: &Path, langua
             }
         }
     }
-    let status = child.wait().await?;
+    let status = wait_child_guarded(&mut child, cancel).await?;
     let json_path = out.with_extension("json");
     // Silero VAD 判定该片段无人声时，CrispASR 会以退出码 0 结束且不生成 JSON；
     // 返回空转录结果，避免单个纯音乐/静音片段中断整段识别，全片无人声时由上层统一提示。
@@ -2837,6 +2873,27 @@ pub async fn run_crispasr_stream(
     run_crispasr_stream_with_backend(bin, model, samples, work, language, ctx, "qwen3", cancel, on_progress, on_segment).await
 }
 
+/// CrispASR transcription result including any unrecovered failed leaf audio intervals.
+#[derive(Debug, Clone, Default)]
+pub struct CrispAsrReport {
+    pub segments: Vec<Segment>,
+    /// Unrecovered failed leaf intervals as `(start_sec, end_sec)`.
+    pub failed_intervals: Vec<(f64, f64)>,
+    pub first_error: Option<String>,
+}
+
+impl CrispAsrReport {
+    /// Total duration in seconds of unrecovered failed audio intervals.
+    pub fn failed_secs(&self) -> f64 {
+        self.failed_intervals.iter().map(|(a, b)| (b - a).max(0.0)).sum()
+    }
+
+    /// True when more than 2 seconds of audio could not be transcribed.
+    pub fn is_partial(&self) -> bool {
+        self.failed_secs() > 2.0
+    }
+}
+
 const CRISP_MIN_SPLIT_SAMPLES: usize = 30 * 16_000;
 const CRISP_MAX_SPLIT_DEPTH: u8 = 3;
 
@@ -2848,19 +2905,20 @@ async fn run_crispasr_slice_resilient<F, Fut>(
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(f64),
     mut run_one: F,
-) -> Result<(Vec<Segment>, Option<anyhow::Error>)>
+) -> Result<(Vec<Segment>, Option<anyhow::Error>, Vec<(f64, f64)>)>
 where
     F: FnMut(usize, f64, usize, usize, f64, f64) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<Segment>>>,
 {
     let total_samples = slice.len().max(1) as f64;
-    let mut stack: Vec<(f64, usize, usize, u8)> = vec![(chunk_start, 0, slice.len(), 0)];
+    let mut stack: Vec<(f64, usize, usize, u8, bool)> = vec![(chunk_start, 0, slice.len(), 0, false)];
     let mut sub_seq = 0usize;
     let mut done_samples = 0usize;
     let mut out = Vec::new();
     let mut first_leaf_err: Option<anyhow::Error> = None;
+    let mut failed_intervals: Vec<(f64, f64)> = Vec::new();
 
-    while let Some((sub_start, rel_s, rel_e, depth)) = stack.pop() {
+    while let Some((sub_start, rel_s, rel_e, depth, retried)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow!("已取消"));
         }
@@ -2894,12 +2952,19 @@ where
                     eprintln!(
                         "[crispasr] bisecting chunk {ci} [{sub_start:.2}s..] after error ({e:#}), depth={depth}, split={mid_sec:.2}s"
                     );
-                    stack.push((mid_sec, mid_rel, rel_e, depth + 1));
-                    stack.push((sub_start, rel_s, mid_rel, depth + 1));
-                } else {
+                    stack.push((mid_sec, mid_rel, rel_e, depth + 1, false));
+                    stack.push((sub_start, rel_s, mid_rel, depth + 1, false));
+                } else if !retried {
                     eprintln!(
-                        "[crispasr] skipping failed leaf in chunk {ci} [{sub_start:.2}s..] at depth={depth}: {e:#}"
+                        "[crispasr] retrying failed leaf in chunk {ci} [{sub_start:.2}s..] at depth={depth}: {e:#}"
                     );
+                    stack.push((sub_start, rel_s, rel_e, depth, true));
+                } else {
+                    let sub_end = sub_start + sub_len as f64 / 16_000.0;
+                    eprintln!(
+                        "[crispasr] skipping failed leaf in chunk {ci} [{sub_start:.2}s..{sub_end:.2}s] at depth={depth}: {e:#}"
+                    );
+                    failed_intervals.push((sub_start, sub_end));
                     if first_leaf_err.is_none() {
                         first_leaf_err = Some(e);
                     }
@@ -2910,7 +2975,7 @@ where
         }
     }
 
-    Ok((out, first_leaf_err))
+    Ok((out, first_leaf_err, failed_intervals))
 }
 
 /// Streams any CrispASR backend (`qwen3`, `sensevoice`, `paraformer`) over VAD-bounded chunks with adaptive parallel workers.
@@ -2924,9 +2989,30 @@ pub async fn run_crispasr_stream_with_backend(
     ctx: &AsrContext,
     backend: &str,
     cancel: Arc<AtomicBool>,
+    on_progress: impl FnMut(f64),
+    on_segment: impl FnMut(Segment),
+) -> Result<Vec<Segment>> {
+    Ok(run_crispasr_stream_with_backend_report(
+        bin, model, samples, work, language, ctx, backend, cancel, on_progress, on_segment,
+    )
+    .await?
+    .segments)
+}
+
+/// Same as `run_crispasr_stream_with_backend`, also reporting any unrecovered failed leaf intervals.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_crispasr_stream_with_backend_report(
+    bin: &Path,
+    model: &Path,
+    samples: &[f32],
+    work: &Path,
+    language: &str,
+    ctx: &AsrContext,
+    backend: &str,
+    cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(f64),
     mut on_segment: impl FnMut(Segment),
-) -> Result<Vec<Segment>> {
+) -> Result<CrispAsrReport> {
     let chunks = crisp_stream_chunks(samples);
     let workers = crispasr_parallelism(chunks.len());
     let threads = crispasr_threads(workers);
@@ -2938,7 +3024,7 @@ pub async fn run_crispasr_stream_with_backend(
     let progress_state = parking_lot::Mutex::new((vec![0.0f64; chunks.len()], 0.0f64, &mut on_progress));
     let seg_sink = parking_lot::Mutex::new(&mut on_segment);
     let slots = tokio::sync::Semaphore::new(workers);
-    let parts: Vec<(Vec<Segment>, Option<anyhow::Error>)> = futures_util::future::try_join_all(
+    let parts: Vec<(Vec<Segment>, Option<anyhow::Error>, Vec<(f64, f64)>)> = futures_util::future::try_join_all(
         chunks.into_iter().enumerate().map(|(ci, (c_start, _c_end, s_idx, e_idx))| {
             let slots = &slots;
             let weights = &weights;
@@ -2963,7 +3049,7 @@ pub async fn run_crispasr_stream_with_backend(
                 if cancel.load(Ordering::Relaxed) {
                     return Err(anyhow!("已取消"));
                 }
-                let (segs, leaf_err) = run_crispasr_slice_resilient(
+                let (segs, leaf_err, failed_intervals) = run_crispasr_slice_resilient(
                     ci,
                     slice,
                     c_start,
@@ -3007,7 +3093,7 @@ pub async fn run_crispasr_stream_with_backend(
                         emit_seg(seg.clone());
                     }
                 }
-                Ok::<(Vec<Segment>, Option<anyhow::Error>), anyhow::Error>((segs, leaf_err))
+                Ok::<(Vec<Segment>, Option<anyhow::Error>, Vec<(f64, f64)>), anyhow::Error>((segs, leaf_err, failed_intervals))
             }
         }),
     )
@@ -3016,9 +3102,11 @@ pub async fn run_crispasr_stream_with_backend(
         return Err(anyhow!("已取消"));
     }
     let mut all_segs = Vec::new();
+    let mut failed_intervals = Vec::new();
     let mut first_err: Option<anyhow::Error> = None;
-    for (segs, err) in parts {
+    for (segs, err, failed) in parts {
         all_segs.extend(segs);
+        failed_intervals.extend(failed);
         if first_err.is_none() {
             first_err = err;
         }
@@ -3035,11 +3123,15 @@ pub async fn run_crispasr_stream_with_backend(
             (st.2)(1.0);
         }
     }
-    Ok(all_segs)
+    Ok(CrispAsrReport {
+        segments: all_segs,
+        failed_intervals,
+        first_error: first_err.map(|e| e.to_string()),
+    })
 }
 
 /// Runs a single streaming PCM batch through CrispASR with resilient silence-midpoint bisection on error.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) async fn transcribe_crispasr_batch(
     bin: &Path,
     model: &Path,
@@ -3052,9 +3144,32 @@ pub(crate) async fn transcribe_crispasr_batch(
     backend: &str,
     threads: usize,
     cancel: Arc<AtomicBool>,
-    mut on_segment: impl FnMut(Segment),
+    on_segment: impl FnMut(Segment),
 ) -> Result<Vec<Segment>> {
-    let (segs, leaf_err) = run_crispasr_slice_resilient(
+    Ok(transcribe_crispasr_batch_report(
+        bin, model, batch_idx, offset_sec, samples, work, language, ctx, backend, threads, cancel, on_segment,
+    )
+    .await?
+    .segments)
+}
+
+/// Same as `transcribe_crispasr_batch`, also reporting any unrecovered failed leaf intervals.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn transcribe_crispasr_batch_report(
+    bin: &Path,
+    model: &Path,
+    batch_idx: usize,
+    offset_sec: f64,
+    samples: &[f32],
+    work: &Path,
+    language: &str,
+    ctx: &AsrContext,
+    backend: &str,
+    threads: usize,
+    cancel: Arc<AtomicBool>,
+    mut on_segment: impl FnMut(Segment),
+) -> Result<CrispAsrReport> {
+    let (segs, leaf_err, failed_intervals) = run_crispasr_slice_resilient(
         batch_idx,
         samples,
         offset_sec,
@@ -3096,7 +3211,11 @@ pub(crate) async fn transcribe_crispasr_batch(
             return Err(err);
         }
     }
-    Ok(segs)
+    Ok(CrispAsrReport {
+        segments: segs,
+        failed_intervals,
+        first_error: leaf_err.map(|e| e.to_string()),
+    })
 }
 
 // ---- running the worker ---------------------------------------------------------------------------
@@ -3158,7 +3277,19 @@ pub async fn decode_16k_isolated(audio: &Path, work: &Path, cancel: &AtomicBool)
     let status = loop {
         if cancel.load(Ordering::Relaxed) { let _ = child.kill().await; let _ = tokio::fs::remove_file(&out).await; return Err(anyhow!("已取消")); }
         tokio::select! {
-            line = err.next_line() => { if let Ok(Some(l)) = line { tail = l; } else { break child.wait().await?; } }
+            line = err.next_line() => {
+                if let Ok(Some(l)) = line {
+                    tail = l;
+                } else {
+                    match wait_child_guarded(&mut child, cancel).await {
+                        Ok(st) => break st,
+                        Err(e) => {
+                            let _ = tokio::fs::remove_file(&out).await;
+                            return Err(e);
+                        }
+                    }
+                }
+            }
             _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
         }
     };
@@ -3227,7 +3358,7 @@ pub async fn run_worker(audio: &Path, model: &Path, language: &str, prompt: &str
             }
         }
     }
-    let status = child.wait().await?;
+    let status = wait_child_guarded(&mut child, &cancel).await?;
     let tail = errtail.await.unwrap_or_default();
     if let Some(e) = error { return Err(anyhow!(e)); }
     if !status.success() { return Err(anyhow!("转写进程异常退出：{}", tail.lines().last().unwrap_or(""))); }
@@ -4286,7 +4417,7 @@ mod crisp_stream_tests {
         let pcm = vec![0.0f32; 300 * 16_000];
         let cancel = AtomicBool::new(false);
         let mut progs = Vec::new();
-        let (segs, err) = super::run_crispasr_slice_resilient(
+        let (segs, err, failed_intervals) = super::run_crispasr_slice_resilient(
             0,
             &pcm,
             10.0,
@@ -4310,24 +4441,63 @@ mod crisp_stream_tests {
         .await
         .expect("bisection should recover");
         assert!(err.is_none());
+        assert!(failed_intervals.is_empty());
         assert_eq!(segs.len(), 2);
         assert!(segs[0].start < segs[1].start);
         assert!((progs.last().copied().unwrap_or(0.0) - 1.0).abs() < 1e-6);
 
-        // Leaf fault isolation: one <30s failing leaf returns recorded error with empty segs
+        // Leaf fault isolation: one <30s failing leaf retries once, then records failed interval
         let short_pcm = vec![0.0f32; 10 * 16_000];
-        let (leaf_segs, leaf_err) = super::run_crispasr_slice_resilient(
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let (leaf_segs, leaf_err, leaf_failed) = super::run_crispasr_slice_resilient(
             1,
             &short_pcm,
             0.0,
             &cancel,
             |_| {},
-            |_, _, _, _, _, _| async move { Err(anyhow::anyhow!("boom")) },
+            |_, _, _, _, _, _| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                async move { Err(anyhow::anyhow!("boom")) }
+            },
         )
         .await
         .expect("leaf failure should be isolated");
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
         assert!(leaf_segs.is_empty());
+        assert_eq!(leaf_failed, vec![(0.0, 10.0)]);
         assert!(leaf_err.unwrap().to_string().contains("boom"));
+
+        // Transient leaf failure recovers on the single retry
+        let transient_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let (rec_segs, rec_err, rec_failed) = super::run_crispasr_slice_resilient(
+            1,
+            &short_pcm,
+            5.0,
+            &cancel,
+            |_| {},
+            |_, start, _, _, _, _| {
+                let n = transient_attempts.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if n == 0 {
+                        Err(anyhow::anyhow!("transient"))
+                    } else {
+                        Ok(vec![crate::model::Segment {
+                            speaker: None,
+                            start,
+                            end: start + 10.0,
+                            text: "recovered".into(),
+                            words: None,
+                        }])
+                    }
+                }
+            },
+        )
+        .await
+        .expect("transient leaf should recover");
+        assert_eq!(transient_attempts.load(Ordering::Relaxed), 2);
+        assert!(rec_err.is_none());
+        assert!(rec_failed.is_empty());
+        assert_eq!(rec_segs.len(), 1);
 
         // Cancellation stops immediately with "已取消"
         let cancelled = AtomicBool::new(true);

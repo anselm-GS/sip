@@ -724,6 +724,29 @@ sipApi.updateMediaShowMeta = async (p) => {
   return { shows, showGroups, folders };
 };
 
+sipApi.batchUpdateMediaShows = async (p) => {
+  if (p.group !== undefined) {
+    const clean = p.group.trim();
+    const next = { ...showGroups };
+    for (const id of p.ids) {
+      if (clean) next[id] = clean;
+      else delete next[id];
+    }
+    showGroups = next;
+    if (clean && !folders.includes(clean)) folders = [...folders, clean];
+  }
+  return { ok: true, shows, showGroups, folders };
+};
+
+sipApi.batchDeleteMediaShows = async (p) => {
+  const idSet = new Set(p.ids);
+  shows = shows.filter((s) => !idSet.has(s.id));
+  const next = { ...showGroups };
+  for (const id of p.ids) delete next[id];
+  showGroups = next;
+  return { ok: true, shows, showGroups, folders, failedIds: [] };
+};
+
 mount(() => (
   <Window id="main" title="Sip" defaultSize={{ width: 1180, height: 820 }} titleBar={{ style: "hidden", height: 36 }}>
     <SipShell />

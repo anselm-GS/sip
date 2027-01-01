@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const KEYRING_SERVICE: &str = "ai.qiaomu.subcast";
-static NO_KEYCHAIN: AtomicBool = AtomicBool::new(false);
+static NO_KEYCHAIN: AtomicBool = AtomicBool::new(cfg!(test));
 static KEY_CACHE: once_cell::sync::Lazy<RwLock<HashMap<String, Option<String>>>> =
     once_cell::sync::Lazy::new(|| RwLock::new(HashMap::new()));
 static KEY_PERSIST_HOOK: OnceLock<Arc<dyn Fn(&str, &str) + Send + Sync>> = OnceLock::new();
@@ -1724,6 +1724,7 @@ mod cache_tests {
 
     #[test]
     fn key_cache_updates_on_set_key() {
+        let prev = NO_KEYCHAIN.load(Ordering::Relaxed);
         set_no_keychain(true);
         KEY_CACHE.write().insert("unit-cache-test".into(), Some("old".into()));
         assert_eq!(get_key("unit-cache-test"), None); // skip_keychain returns None before cache
@@ -1731,7 +1732,7 @@ mod cache_tests {
         assert_eq!(get_key("unit-cache-test").as_deref(), Some("fresh-token"));
         set_key("unit-cache-test", "").unwrap();
         assert_eq!(KEY_CACHE.read().get("unit-cache-test").cloned().flatten(), None);
-        set_no_keychain(false);
+        set_no_keychain(prev);
     }
 
     #[test]

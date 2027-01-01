@@ -787,15 +787,16 @@ async fn sync_subscriptions(
         let _ = db.merge_sync_tombstones("feed", &del_ids.into_iter().collect());
         let _ = db.merge_sync_tombstones("feed_url", &del_urls.into_iter().collect());
         let _ = db.merge_sync_tombstones("folder", &del_folders.into_iter().collect());
+        for (fid, deleted_at) in &local_deletes {
+            db.unsubscribe_synced(fid, *deleted_at)?;
+        }
+        let tx = db.conn().unchecked_transaction()?;
         for (url_key, winner) in &merged.personal_feeds {
             let _ = db.clear_sync_tombstone("feed", &winner.id);
             let _ = db.clear_sync_tombstone("feed_url", url_key);
         }
         for folder in &merged_folders {
             let _ = db.clear_sync_tombstone("folder", folder);
-        }
-        for (fid, deleted_at) in &local_deletes {
-            db.unsubscribe_synced(fid, *deleted_at)?;
         }
         for feed in &local_upserts {
             let _ = db.upsert_personal_feed_raw(feed);
@@ -832,6 +833,7 @@ async fn sync_subscriptions(
             let _ = db.set_subscription_order(&merged_order);
             local_changes += 1;
         }
+        tx.commit()?;
     }
 
     report.added_personal_feed_ids = newly_added_feed_ids;
@@ -1063,16 +1065,20 @@ async fn sync_media_shows(
     let local_changes = to_upsert.len() + to_delete_ids.len();
     {
         let conn = state.subcast.db.lock();
+        for (show_id, _, _) in &to_delete_ids {
+            let _ = media_db::delete_show(&conn, show_id, None);
+        }
+        let tx = conn.unchecked_transaction()?;
         for (key, winner) in &merged_shows {
             let feed = winner.feed_url.trim();
             if feed.is_empty() {
                 continue;
             }
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "DELETE FROM sync_subs WHERE LOWER(TRIM(feed_url)) = ?1 AND feed_url != ?2",
                 params![key, feed],
             );
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "INSERT INTO sync_subs(feed_url, deleted_at, updated_at) VALUES(?1, NULL, ?2)
                  ON CONFLICT(feed_url) DO UPDATE SET deleted_at = NULL, updated_at = MAX(updated_at, excluded.updated_at)
                  WHERE sync_subs.deleted_at IS NOT NULL",
@@ -1080,24 +1086,23 @@ async fn sync_media_shows(
             );
         }
         for (key, del_ts) in &del_map {
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "DELETE FROM sync_subs WHERE LOWER(TRIM(feed_url)) = ?1 AND feed_url != ?1",
                 params![key],
             );
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "INSERT INTO sync_subs(feed_url, deleted_at, updated_at) VALUES(?1, ?2, ?2)
                  ON CONFLICT(feed_url) DO UPDATE SET deleted_at = MAX(COALESCE(deleted_at, 0), excluded.deleted_at), updated_at = MAX(updated_at, excluded.updated_at)",
                 params![key, del_ts],
             );
         }
-        for (show_id, feed_url, del_ts) in &to_delete_ids {
+        for (_, feed_url, del_ts) in &to_delete_ids {
             let feed = feed_url.trim();
-            let _ = media_db::delete_show(&conn, show_id, None);
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "DELETE FROM sync_subs WHERE LOWER(TRIM(feed_url)) = LOWER(?1) AND feed_url != ?1",
                 params![feed],
             );
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "INSERT OR REPLACE INTO sync_subs(feed_url, deleted_at, updated_at) VALUES(?1, ?2, ?2)",
                 params![feed, del_ts],
             );
@@ -1116,8 +1121,9 @@ async fn sync_media_shows(
                 unplayed: 0,
                 new_count: 0,
             };
-            let _ = media_db::upsert_show(&conn, &show);
+            let _ = media_db::upsert_show(&tx, &show);
         }
+        tx.commit()?;
     }
 
     report.added_media_show_ids = newly_added_ids;
@@ -1360,10 +1366,11 @@ async fn sync_reading_state(
     let local_changes = {
         let db = state.rss_db.lock();
         let _ = db.merge_sync_tombstones("bookmark", &del_bm.clone().into_iter().collect());
+        let r_cnt = db.upsert_read_state_batch(&reads_to_apply)?;
+        let tx = db.conn().unchecked_transaction()?;
         for id in merged_bm.keys() {
             let _ = db.clear_sync_tombstone("bookmark", id);
         }
-        let r_cnt = db.upsert_read_state_batch(&reads_to_apply)?;
         for (id, bm) in &bm_upserts {
             let _ = db.upsert_bookmark_raw(id, bm.saved_at, bm.note.as_deref());
         }
@@ -1373,6 +1380,7 @@ async fn sync_reading_state(
         for m in &meta_upserts {
             let _ = db.upsert_article_meta_raw(m);
         }
+        tx.commit()?;
         r_cnt + bm_upserts.len() + bm_deletes.len() + meta_upserts.len()
     };
 
@@ -1570,6 +1578,7 @@ async fn sync_highlights(
     {
         let db = state.rss_db.lock();
         let _ = db.merge_sync_tombstones("highlight", &del_hl.clone().into_iter().collect());
+        let tx = db.conn().unchecked_transaction()?;
         for id in merged_hl.keys() {
             let _ = db.clear_sync_tombstone("highlight", id);
         }
@@ -1579,6 +1588,7 @@ async fn sync_highlights(
         for h in &to_upsert {
             let _ = db.insert_highlight(h);
         }
+        tx.commit()?;
     }
     for id in &to_delete {
         state.vectors.notify_event(crate::vector_engine::IndexEvent::DeleteSource {
@@ -1902,6 +1912,7 @@ async fn sync_vocab(
         let db = state.rss_db.lock();
         let _ = db.merge_sync_tombstones("vocab", &del_words.clone().into_iter().collect());
         let _ = db.merge_sync_tombstones("known_word", &del_kw.clone().into_iter().collect());
+        let tx = db.conn().unchecked_transaction()?;
         for (k, w) in &merged_words {
             let _ = db.clear_sync_tombstone("vocab", k);
             let _ = db.clear_sync_tombstone("vocab", &w.id);
@@ -1915,6 +1926,7 @@ async fn sync_vocab(
         for lemma in &kw_deletes {
             let _ = db.remove_known_word_raw(lemma);
         }
+        tx.commit()?;
     }
 
     let merged = VocabPayload {

@@ -223,7 +223,28 @@ impl SipEngine {
             } else if route.starts_with("/memory-index/") {
                 vector_engine::rpc::dispatch(&route, &body)
             } else {
-                router::dispatch(&route, &body)
+                #[cfg(debug_assertions)]
+                {
+                    let route_dbg = route.clone();
+                    let body_dbg = body.clone();
+                    let rt_handle = tokio::runtime::Handle::try_current().ok();
+                    std::thread::Builder::new()
+                        .name("sip-rpc-dbg".into())
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn(move || {
+                            let _rt_guard = rt_handle.as_ref().map(|h| h.enter());
+                            router::dispatch(&route_dbg, &body_dbg)
+                        })
+                        .map_err(anyhow::Error::from)
+                        .and_then(|h| {
+                            h.join()
+                                .map_err(|_| anyhow::anyhow!("router thread panicked"))?
+                        })
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    router::dispatch(&route, &body)
+                }
             }
             .map_err(|e| format!("{e:#}"))
         })

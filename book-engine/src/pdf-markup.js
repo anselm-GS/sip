@@ -1,6 +1,6 @@
 /**
  * [INPUT]: PDF page shells and normalized [0..1] viewport coordinates from sip-book-engine.js
- * [OUTPUT]: exports buildSmoothSvgPath, pointToSegmentDist, strokeHitByEraser, sanitizeMarkupState, and PdfMarkupController (freehand SVG ink, inline text boxes, eraser, undo/redo, debounced persistence)
+ * [OUTPUT]: exports buildSmoothSvgPath, pointToSegmentDist, strokeHitByEraser, sanitizeMarkupState, and PdfMarkupController (bookId/revision-fenced freehand SVG ink, inline text boxes, eraser, structural-sharing immutable undo/redo, synchronous flushPendingSave)
  * [POS]: Zero-modifier PDF markup engine inside book-engine/src/ (coordinates stay locked across zoom levels)
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -90,6 +90,14 @@ function normalizeHexColor(value) {
   return VALID_COLORS[1];
 }
 
+function freezePoint(p) {
+  return Object.freeze([p[0], p[1]]);
+}
+
+function freezePoints(points) {
+  return Object.freeze(points.map(freezePoint));
+}
+
 export function sanitizeMarkupState(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   const rawStrokes = Array.isArray(src.strokes) ? src.strokes : [];
@@ -110,20 +118,24 @@ export function sanitizeMarkupState(raw) {
               Number.isFinite(Number(p[1]))
           )
           .slice(0, MAX_POINTS_PER_STROKE)
-          .map((p) => [
-            round4(Math.max(0, Math.min(1, Number(p[0])))),
-            round4(Math.max(0, Math.min(1, Number(p[1])))),
-          ])
+          .map((p) =>
+            freezePoint([
+              round4(Math.max(0, Math.min(1, Number(p[0])))),
+              round4(Math.max(0, Math.min(1, Number(p[1])))),
+            ])
+          )
       : [];
     if (!pts.length) continue;
     const width = Math.max(1, Math.min(12, Number(st.width) || 3));
-    strokes.push({
-      id: String(st.id || `ink-${Date.now()}-${strokes.length}`),
-      page,
-      color: normalizeHexColor(st.color),
-      width,
-      points: pts,
-    });
+    strokes.push(
+      Object.freeze({
+        id: String(st.id || `ink-${Date.now()}-${strokes.length}`),
+        page,
+        color: normalizeHexColor(st.color),
+        width,
+        points: Object.freeze(pts),
+      })
+    );
   }
 
   const textBoxes = [];
@@ -134,24 +146,27 @@ export function sanitizeMarkupState(raw) {
     if (!text) continue;
     const page = Math.max(1, Math.floor(Number(tb.page) || 0));
     const fontSize = Math.max(10, Math.min(28, Math.round(Number(tb.fontSize) || 14)));
-    textBoxes.push({
-      id: String(tb.id || `tb-${Date.now()}-${textBoxes.length}`),
-      page,
-      x: round4(Math.max(0, Math.min(0.95, Number(tb.x) || 0))),
-      y: round4(Math.max(0, Math.min(0.95, Number(tb.y) || 0))),
-      color: normalizeHexColor(tb.color),
-      fontSize,
-      text,
-    });
+    textBoxes.push(
+      Object.freeze({
+        id: String(tb.id || `tb-${Date.now()}-${textBoxes.length}`),
+        page,
+        x: round4(Math.max(0, Math.min(0.95, Number(tb.x) || 0))),
+        y: round4(Math.max(0, Math.min(0.95, Number(tb.y) || 0))),
+        color: normalizeHexColor(tb.color),
+        fontSize,
+        text,
+      })
+    );
   }
 
   return { strokes, textBoxes };
 }
 
 function cloneSnapshot(strokes, textBoxes) {
+  // Structural sharing: strokes, their frozen points arrays, and textBoxes are immutable.
   return {
-    strokes: strokes.map((s) => ({ ...s, points: s.points.map((p) => [p[0], p[1]]) })),
-    textBoxes: textBoxes.map((t) => ({ ...t })),
+    strokes: strokes.slice(),
+    textBoxes: textBoxes.slice(),
   };
 }
 
@@ -159,6 +174,9 @@ export class PdfMarkupController {
   constructor(engine, postToHost) {
     this.engine = engine;
     this.postToHost = postToHost;
+    this.bookId = null;
+    this.revision = 0;
+    this.dirty = false;
     this.toolMode = "select"; // "select" | "region" | "ink" | "text" | "erase"
     this.color = VALID_COLORS[1];
     this.strokeWidth = 3;
@@ -170,13 +188,75 @@ export class PdfMarkupController {
     this.redoStack = [];
     this.activeDraw = null;
     this.activeErase = null;
+    this.activeDragPage = null;
     this.editingTextId = null;
     this.saveTimer = null;
   }
 
+  bindBook(bookId) {
+    this.bookId = bookId ? String(bookId) : null;
+  }
+
+  hasActiveInteractionOnPage(pageNum) {
+    if (this.activeDraw?.pageNum === pageNum) return true;
+    if (this.activeErase?.pageNum === pageNum) return true;
+    if (this.activeDragPage === pageNum) return true;
+    if (
+      this.editingTextId &&
+      this.textBoxes.some((tb) => tb.id === this.editingTextId && tb.page === pageNum)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  flushPendingSave() {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (this.editingTextId && typeof document !== "undefined") {
+      const ta = document.querySelector(`textarea[data-tb-input="${this.editingTextId}"]`);
+      if (ta) {
+        const val = ta.value.trim();
+        const idx = this.textBoxes.findIndex((item) => item.id === this.editingTextId);
+        if (idx >= 0) {
+          const prev = this.textBoxes[idx];
+          if (!val) {
+            this.textBoxes = this.textBoxes.filter((item) => item.id !== this.editingTextId);
+            if (prev.text) {
+              this.revision += 1;
+              this.dirty = true;
+            }
+          } else if (prev.text !== val) {
+            this.textBoxes = this.textBoxes.map((item, i) =>
+              i === idx ? Object.freeze({ ...item, text: val }) : item
+            );
+            this.revision += 1;
+            this.dirty = true;
+          }
+        }
+      }
+    }
+    if (!this.dirty) return false;
+    const targetBookId = this.bookId || this.engine?.bookId || null;
+    if (!targetBookId) return false;
+    this.dirty = false;
+    this.postToHost("pdfMarkupSave", {
+      bookId: targetBookId,
+      openGen: this.engine?.activeHostOpenGen ?? this.engine?.openGen,
+      revision: this.revision,
+      strokes: this.strokes,
+      textBoxes: this.textBoxes,
+    });
+    return true;
+  }
+
   reset() {
-    clearTimeout(this.saveTimer);
-    this.saveTimer = null;
+    this.flushPendingSave();
+    this.bookId = null;
+    this.revision = 0;
+    this.dirty = false;
     this.toolMode = "select";
     this.hidden = false;
     this.strokes = [];
@@ -185,17 +265,30 @@ export class PdfMarkupController {
     this.redoStack = [];
     this.activeDraw = null;
     this.activeErase = null;
+    this.activeDragPage = null;
     this.editingTextId = null;
     this.syncHostClasses();
   }
 
-  loadState(raw) {
+  loadState(raw, bookId = null) {
+    const nextBookId = bookId || raw?.bookId || this.engine?.bookId || this.bookId || null;
+    if (this.bookId && nextBookId && this.bookId !== nextBookId) {
+      this.flushPendingSave();
+    }
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.bookId = nextBookId ? String(nextBookId) : null;
+    this.revision = Number.isInteger(raw?.revision) ? raw.revision : 0;
+    this.dirty = false;
     const clean = sanitizeMarkupState(raw);
     this.strokes = clean.strokes;
     this.textBoxes = clean.textBoxes;
     this.undoStack = [];
     this.redoStack = [];
     this.editingTextId = null;
+    this.activeDragPage = null;
     this.renderAllVisiblePages();
     this.emitMeta();
   }
@@ -270,6 +363,8 @@ export class PdfMarkupController {
 
   emitMeta() {
     this.postToHost("pdfMarkupMeta", {
+      bookId: this.bookId || this.engine?.bookId || null,
+      openGen: this.engine?.activeHostOpenGen ?? this.engine?.openGen,
       canUndo: this.undoStack.length > 0,
       canRedo: this.redoStack.length > 0,
       strokeCount: this.strokes.length,
@@ -278,12 +373,14 @@ export class PdfMarkupController {
   }
 
   scheduleSave() {
-    clearTimeout(this.saveTimer);
+    if (!this.bookId && this.engine?.bookId) {
+      this.bookId = String(this.engine.bookId);
+    }
+    this.revision += 1;
+    this.dirty = true;
+    if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => {
-      this.postToHost("pdfMarkupSave", {
-        strokes: this.strokes,
-        textBoxes: this.textBoxes,
-      });
+      this.flushPendingSave();
     }, 250);
   }
 
@@ -368,15 +465,18 @@ export class PdfMarkupController {
         const pt = getNorm(ev);
         const before = cloneSnapshot(this.strokes, this.textBoxes);
         const id = `tb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        this.textBoxes.push({
-          id,
-          page: pageNum,
-          x: round4(Math.max(0.01, Math.min(0.75, pt.x))),
-          y: round4(Math.max(0.01, Math.min(0.9, pt.y))),
-          color: this.color,
-          fontSize: this.fontSize,
-          text: "",
-        });
+        this.textBoxes = [
+          ...this.textBoxes,
+          Object.freeze({
+            id,
+            page: pageNum,
+            x: round4(Math.max(0.01, Math.min(0.75, pt.x))),
+            y: round4(Math.max(0.01, Math.min(0.9, pt.y))),
+            color: this.color,
+            fontSize: this.fontSize,
+            text: "",
+          }),
+        ];
         this.pushHistory(before);
         this.editingTextId = id;
         this.renderPage(shell, pageNum);
@@ -409,8 +509,15 @@ export class PdfMarkupController {
         const { stroke, before } = this.activeDraw;
         this.activeDraw = null;
         if (stroke.points.length) {
+          const frozenStroke = Object.freeze({
+            id: stroke.id,
+            page: stroke.page,
+            color: stroke.color,
+            width: stroke.width,
+            points: freezePoints(stroke.points),
+          });
           this.pushHistory(before);
-          this.strokes.push(stroke);
+          this.strokes = [...this.strokes, frozenStroke];
           this.scheduleSave();
           this.emitMeta();
         }
@@ -527,12 +634,17 @@ export class PdfMarkupController {
         const commit = () => {
           const val = ta.value.trim();
           this.editingTextId = null;
+          let changed = false;
           if (!val) {
             this.textBoxes = this.textBoxes.filter((item) => item.id !== tb.id);
-          } else {
-            tb.text = val;
+            changed = Boolean(tb.text);
+          } else if (tb.text !== val) {
+            this.textBoxes = this.textBoxes.map((item) =>
+              item.id === tb.id ? Object.freeze({ ...item, text: val }) : item
+            );
+            changed = true;
           }
-          this.scheduleSave();
+          if (changed) this.scheduleSave();
           this.emitMeta();
           this.renderPage(shell, pageNum);
         };
@@ -598,30 +710,37 @@ export class PdfMarkupController {
         this.renderPage(shell, pageNum);
       });
 
-      // Drag to reposition
+      // Drag to reposition (immutable update so shared history snapshots stay untouched)
       box.addEventListener("pointerdown", (e) => {
         if (e.button !== 0 || e.target === delBtn || this.toolMode === "erase" || this.toolMode === "ink") return;
         const startX = e.clientX;
         const startY = e.clientY;
         const origX = tb.x;
         const origY = tb.y;
+        let curX = origX;
+        let curY = origY;
         const shellRect = shell.getBoundingClientRect();
         let moved = false;
         const before = cloneSnapshot(this.strokes, this.textBoxes);
+        this.activeDragPage = pageNum;
         const onMove = (me) => {
           const dx = me.clientX - startX;
           const dy = me.clientY - startY;
           if (Math.hypot(dx, dy) > 3) moved = true;
           if (!moved) return;
-          tb.x = round4(Math.max(0.01, Math.min(0.92, origX + dx / Math.max(1, shellRect.width))));
-          tb.y = round4(Math.max(0.01, Math.min(0.94, origY + dy / Math.max(1, shellRect.height))));
-          box.style.left = `${tb.x * 100}%`;
-          box.style.top = `${tb.y * 100}%`;
+          curX = round4(Math.max(0.01, Math.min(0.92, origX + dx / Math.max(1, shellRect.width))));
+          curY = round4(Math.max(0.01, Math.min(0.94, origY + dy / Math.max(1, shellRect.height))));
+          box.style.left = `${curX * 100}%`;
+          box.style.top = `${curY * 100}%`;
         };
         const onUp = () => {
           window.removeEventListener("pointermove", onMove);
           window.removeEventListener("pointerup", onUp);
+          if (this.activeDragPage === pageNum) this.activeDragPage = null;
           if (moved) {
+            this.textBoxes = this.textBoxes.map((item) =>
+              item.id === tb.id ? Object.freeze({ ...item, x: curX, y: curY }) : item
+            );
             this.pushHistory(before);
             this.scheduleSave();
           }

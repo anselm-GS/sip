@@ -1,10 +1,10 @@
 /**
- * [INPUT]: depends on nsh primitives (computed, effect, Image, ScrollView, signal, Text, View), nsh/base (Input), sipApi, appStore (notify, personalFeeds, socialLoginPrompt, subscribeSmart), SipDialog, SipButton, SipSpinner, and Icons
- * [OUTPUT]: exports JikeFollowsDialog, WeiboFollowsDialog, ZhihuFollowsDialog, and RedditFollowsDialog modals sharing SocialFollowsDialog for browsing and batch-importing a logged-in user's followed creators and subscribed topics/SuperTopics/columns/subreddits
+ * [INPUT]: depends on nsh primitives (computed, effect, Image, List, signal, Text, View), nsh/base (Input), sipApi, appStore (notify, personalFeeds, socialLoginPrompt, subscribeSmart), SipDialog, SipButton, SipSpinner, and Icons
+ * [OUTPUT]: exports JikeFollowsDialog, WeiboFollowsDialog, ZhihuFollowsDialog, and RedditFollowsDialog modals sharing SocialFollowsDialog with virtualized List for browsing and batch-importing a logged-in user's followed creators and subscribed topics/SuperTopics/columns/subreddits
  * [POS]: Shared Jike, Weibo, Zhihu & Reddit import modals invoked from DiscoverView and SettingsSocialPanel
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { computed, effect, Image, Scroll, signal, Text, View } from "nsh";
+import { computed, effect, Image, List, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import {
@@ -497,16 +497,9 @@ function SocialFollowsDialog(props: FollowsDialogProps & { platform: FollowsPlat
           </View>
         </View>
 
-        <Scroll class="flex-1" contentClass="px-5 py-3">
-          <If when={loading() && !payload()}>
-            <View class="py-16 items-center justify-center gap-2.5">
-              <SipSpinner size={18} />
-              <Text class="text-[12.5px] text-muted-foreground">{c.loadingText}</Text>
-            </View>
-          </If>
-
+        <View class="flex-1 min-h-0 flex-col">
           <If when={Boolean(errorText())}>
-            <View class="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/30 px-4 py-3 mb-3 flex-row items-center justify-between gap-3">
+            <View class="mx-5 mt-3 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/30 px-4 py-3 flex-row items-center justify-between gap-3">
               <Text class="flex-1 text-[12px] text-rose-700 dark:text-rose-300">
                 {errorText()}
               </Text>
@@ -519,8 +512,15 @@ function SocialFollowsDialog(props: FollowsDialogProps & { platform: FollowsPlat
             </View>
           </If>
 
+          <If when={loading() && !payload()}>
+            <View class="flex-1 py-16 items-center justify-center gap-2.5">
+              <SipSpinner size={18} />
+              <Text class="text-[12.5px] text-muted-foreground">{c.loadingText}</Text>
+            </View>
+          </If>
+
           <If when={!loading() && payload() !== null && !payload()?.loggedIn}>
-            <View class="py-14 items-center justify-center gap-3">
+            <View class="flex-1 px-5 py-14 items-center justify-center gap-3">
               <Text class="text-[14px] font-semibold text-foreground">
                 {payload()?.authExpired ? `${c.platformName}登录态已失效` : `尚未登录${c.platformName}账号`}
               </Text>
@@ -541,7 +541,7 @@ function SocialFollowsDialog(props: FollowsDialogProps & { platform: FollowsPlat
             <If
               when={filteredList().length > 0}
               else={
-                <View class="py-14 items-center justify-center gap-2">
+                <View class="flex-1 px-5 py-14 items-center justify-center gap-2">
                   <Text class="text-[13px] text-muted-foreground">
                     {filterQuery().trim()
                       ? c.emptyFilter
@@ -552,124 +552,129 @@ function SocialFollowsDialog(props: FollowsDialogProps & { platform: FollowsPlat
                 </View>
               }
             >
-              <View class="flex-col gap-2">
-                <Each of={filteredList()}>
-                  {(item) => {
-                    const done = () => isItemSubscribed(item());
-                    const checked = () => selectedUrls().has(item().inputUrl);
-                    const isTopic = () => item().id.startsWith(c.topicIdPrefix);
-                    return (
-                      <View class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-card hover:bg-accent px-3.5 py-2.5">
+              <List
+                testID={`${c.prefix}-list`}
+                class="flex-1 min-h-0"
+                contentClass="px-5 py-3 gap-2"
+                each={filteredList()}
+                estimatedItemSize={58}
+                keyExtractor={(item) => `${props.platform}:${item.id || item.inputUrl}`}
+              >
+                {(item) => {
+                  const done = () => isItemSubscribed(item());
+                  const checked = () => selectedUrls().has(item().inputUrl);
+                  const isTopic = () => item().id.startsWith(c.topicIdPrefix);
+                  return (
+                    <View class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-card hover:bg-accent px-3.5 py-2.5">
+                      <View
+                        testID={
+                          props.platform === "jike"
+                            ? `jike-follow-row-${item().id}`
+                            : props.platform === "weibo"
+                              ? `weibo-follow-row-${item().id}`
+                              : `zhihu-follow-row-${item().id}`
+                        }
+                        onPress={() => toggleOne(item())}
+                        role="button"
+                        style={{ cursor: done() || importing() ? "default" : "pointer" }}
+                        class="flex-1 min-w-0 flex-row items-center gap-2.5"
+                      >
                         <View
-                          testID={
-                            props.platform === "jike"
-                              ? `jike-follow-row-${item().id}`
-                              : props.platform === "weibo"
-                                ? `weibo-follow-row-${item().id}`
-                                : `zhihu-follow-row-${item().id}`
+                          class={
+                            done()
+                              ? "w-4 h-4 rounded border border-emerald-500/40 bg-emerald-500/15 items-center justify-center"
+                              : checked()
+                                ? "w-4 h-4 rounded border border-primary bg-primary items-center justify-center"
+                                : "w-4 h-4 rounded border border-border bg-background items-center justify-center"
                           }
-                          onPress={() => toggleOne(item())}
-                          role="button"
-                          style={{ cursor: done() || importing() ? "default" : "pointer" }}
-                          class="flex-1 min-w-0 flex-row items-center gap-2.5"
+                          style={{ flexShrink: 0 }}
                         >
-                          <View
-                            class={
-                              done()
-                                ? "w-4 h-4 rounded border border-emerald-500/40 bg-emerald-500/15 items-center justify-center"
-                                : checked()
-                                  ? "w-4 h-4 rounded border border-primary bg-primary items-center justify-center"
-                                  : "w-4 h-4 rounded border border-border bg-background items-center justify-center"
-                            }
-                            style={{ flexShrink: 0 }}
-                          >
-                            <If when={done() || checked()}>
-                              <Ico
-                                icon={Check}
-                                size={11}
-                                class={
-                                  done()
-                                    ? "text-emerald-700 dark:text-emerald-300"
-                                    : "text-primary-foreground"
-                                }
-                              />
-                            </If>
-                          </View>
-
-                          <If
-                            when={item().avatar}
-                            else={
-                              <View
-                                class="w-8 h-8 rounded-full bg-muted items-center justify-center border border-border"
-                                style={{ flexShrink: 0 }}
-                              >
-                                <Text class="text-[12px] font-semibold text-foreground">
-                                  {item().name.slice(0, 1).toUpperCase()}
-                                </Text>
-                              </View>
-                            }
-                          >
-                            {(av) => (
-                              <Image
-                                src={av()}
-                                class="rounded-full bg-[#F5F1EA]"
-                                style={{ width: 32, height: 32, flexShrink: 0 }}
-                              />
-                            )}
+                          <If when={done() || checked()}>
+                            <Ico
+                              icon={Check}
+                              size={11}
+                              class={
+                                done()
+                                  ? "text-emerald-700 dark:text-emerald-300"
+                                  : "text-primary-foreground"
+                              }
+                            />
                           </If>
-
-                          <View class="flex-1 min-w-0 flex-col gap-0.5">
-                            <View class="flex-row items-center gap-1.5">
-                              <Text class="line-clamp-1 text-[13px] font-semibold text-foreground">
-                                {item().name}
-                              </Text>
-                              <View class="rounded bg-secondary px-1.5 py-0.5">
-                                <Text class="text-[10px] font-medium text-muted-foreground">
-                                  {isTopic() ? c.topicUnit : c.userUnit}
-                                </Text>
-                              </View>
-                              <If when={Boolean(item().followers)}>
-                                <Text class="text-[11px] text-muted-foreground line-clamp-1">
-                                  {item().followers}
-                                </Text>
-                              </If>
-                            </View>
-                            <If when={item().bio !== ""}>
-                              <Text class="line-clamp-1 text-[11.5px] text-muted-foreground">
-                                {item().bio}
-                              </Text>
-                            </If>
-                          </View>
                         </View>
 
-                        <View class="flex-row items-center gap-1.5" style={{ flexShrink: 0 }}>
-                          <If when={Boolean(props.onPreview)}>
+                        <If
+                          when={item().avatar}
+                          else={
                             <View
-                              onPress={() => props.onPreview?.(item())}
-                              role="button"
-                              style={{ cursor: "pointer" }}
-                              class="flex-row items-center gap-1 rounded-lg border border-border bg-background hover:bg-muted px-2 py-1 active:opacity-75"
+                              class="w-8 h-8 rounded-full bg-muted items-center justify-center border border-border"
+                              style={{ flexShrink: 0 }}
                             >
-                              <Ico icon={Eye} size={11} class="text-muted-foreground" />
-                              <Text class="text-[11px] text-muted-foreground">预览</Text>
-                            </View>
-                          </If>
-                          <If when={done()}>
-                            <View class="rounded-lg bg-[#F0F7F2] dark:bg-emerald-950/40 px-2 py-1">
-                              <Text class="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                                已订阅
+                              <Text class="text-[12px] font-semibold text-foreground">
+                                {item().name.slice(0, 1).toUpperCase()}
                               </Text>
                             </View>
+                          }
+                        >
+                          {(av) => (
+                            <Image
+                              src={av()}
+                              class="rounded-full bg-[#F5F1EA]"
+                              style={{ width: 32, height: 32, flexShrink: 0 }}
+                            />
+                          )}
+                        </If>
+
+                        <View class="flex-1 min-w-0 flex-col gap-0.5">
+                          <View class="flex-row items-center gap-1.5">
+                            <Text class="line-clamp-1 text-[13px] font-semibold text-foreground">
+                              {item().name}
+                            </Text>
+                            <View class="rounded bg-secondary px-1.5 py-0.5">
+                              <Text class="text-[10px] font-medium text-muted-foreground">
+                                {isTopic() ? c.topicUnit : c.userUnit}
+                              </Text>
+                            </View>
+                            <If when={Boolean(item().followers)}>
+                              <Text class="text-[11px] text-muted-foreground line-clamp-1">
+                                {item().followers}
+                              </Text>
+                            </If>
+                          </View>
+                          <If when={item().bio !== ""}>
+                            <Text class="line-clamp-1 text-[11.5px] text-muted-foreground">
+                              {item().bio}
+                            </Text>
                           </If>
                         </View>
                       </View>
-                    );
-                  }}
-                </Each>
-              </View>
+
+                      <View class="flex-row items-center gap-1.5" style={{ flexShrink: 0 }}>
+                        <If when={Boolean(props.onPreview)}>
+                          <View
+                            onPress={() => props.onPreview?.(item())}
+                            role="button"
+                            style={{ cursor: "pointer" }}
+                            class="flex-row items-center gap-1 rounded-lg border border-border bg-background hover:bg-muted px-2 py-1 active:opacity-75"
+                          >
+                            <Ico icon={Eye} size={11} class="text-muted-foreground" />
+                            <Text class="text-[11px] text-muted-foreground">预览</Text>
+                          </View>
+                        </If>
+                        <If when={done()}>
+                          <View class="rounded-lg bg-[#F0F7F2] dark:bg-emerald-950/40 px-2 py-1">
+                            <Text class="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                              已订阅
+                            </Text>
+                          </View>
+                        </If>
+                      </View>
+                    </View>
+                  );
+                }}
+              </List>
             </If>
           </If>
-        </Scroll>
+        </View>
       </SipDialog>
     </If>
   );

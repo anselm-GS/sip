@@ -109,11 +109,14 @@ fn stream_lock(video_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Aligned {
-    /// same: subtitles fit the file that plays | aligned: `map` converts | unknown: nothing to compare with | failed: files share too little
+    /// same: subtitles verified to fit the file that plays | aligned: `map` converts | unverified: no reference / unsupported source | unknown: nothing to compare with | failed: files share too little
     pub status: &'static str,
     pub map: Option<align::TimeMap>,
     pub path: Option<String>,
     pub local_bytes: u64,
+    /// True only when alignment was acoustically verified (byte-match to audio-ref, fingerprint, VAD, or probe).
+    #[serde(default)]
+    pub verified: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -649,6 +652,8 @@ pub async fn search_show(ctx: &CoreCtx, show_id: &str, query: &str) -> Result<Ve
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
         search_episodes(&conn, &sid, &q)
     })
     .await?
@@ -1994,7 +1999,7 @@ pub async fn auto_align_episode(
     if !force {
         let conn = ctx.db.lock();
         if db::get_blob(&conn, &ep.id, "sip-offset").ok().flatten().is_some() {
-            return Ok(Aligned { status: "manual", map: None, path: None, local_bytes: 0 });
+            return Ok(Aligned { status: "manual", map: None, path: None, local_bytes: 0, verified: false });
         }
         let key = if ep.video_id.is_some() { "tmap-video" } else { "tmap" };
         if let Some(saved) = db::get_blob(&conn, &ep.id, key)
@@ -2003,7 +2008,7 @@ pub async fn auto_align_episode(
             .and_then(|s| serde_json::from_str::<align::TimeMap>(&s).ok())
         {
             if saved.method == "manual" {
-                return Ok(Aligned { status: "manual", map: Some(saved), path: None, local_bytes: 0 });
+                return Ok(Aligned { status: "manual", map: Some(saved), path: None, local_bytes: 0, verified: false });
             }
         }
     }
@@ -2041,16 +2046,16 @@ pub async fn align_audio(
     let episode_id = ep.id.as_str();
     let local = offline::find(&ctx.data, episode_id).or_else(|| offline::cached(&ctx.data, episode_id));
     let local_bytes = local.as_ref().map(|l| l.bytes).unwrap_or(0);
-    let none = |status| Ok(Aligned { status, map: None, path: None, local_bytes });
+    let none = |status, verified| Ok(Aligned { status, map: None, path: None, local_bytes, verified });
     let (Some(url), None) = (ep.audio_url.clone(), &ep.video_id) else {
-        return none("same");
+        return none("unverified", false);
     };
     if !has_transcript && aref.is_none() {
-        return none("unknown");
+        return none("unknown", false);
     }
     if let Some(m) = saved {
         if !force && m.method == "manual" {
-            return Ok(Aligned { status: "manual", map: Some(m), path: local.map(|l| l.path), local_bytes });
+            return Ok(Aligned { status: "manual", map: Some(m), path: local.map(|l| l.path), local_bytes, verified: false });
         }
         let rev_ok = saved_rev.is_empty() || saved_rev == cur_rev;
         let mut fits = rev_ok && (m.play_bytes == local_bytes || ((m.method == "same" || ((m.method == "probe" || m.method == "vad") && m.play_bytes > 0)) && local.is_none()));
@@ -2062,17 +2067,17 @@ pub async fn align_audio(
             }
         }
         if fits && m.method != "same" && !(force && m.method != "manual") {
-            return Ok(Aligned { status: "aligned", map: Some(m), path: local.map(|l| l.path), local_bytes });
+            return Ok(Aligned { status: "aligned", map: Some(m), path: local.map(|l| l.path), local_bytes, verified: true });
         }
         if fits && m.method == "same" && !force {
-            return none("same");
+            return none("same", true);
         }
     }
     let has_fp = aref.as_ref().is_some_and(|a| a.fp.is_some() || a.has_fp);
     let installed_model = pick_installed_asr_model(&ctx.data, model);
     let job = format!("al:{episode_id}");
     if ctx.running(&job) {
-        return none("unknown");
+        return none("unknown", false);
     }
     let cancel = ctx.job(&job);
     let result: Result<Aligned> = async {
@@ -2088,7 +2093,7 @@ pub async fn align_audio(
             };
             if play_bytes == Some(a.bytes) {
                 save(&align::TimeMap::same(a.bytes));
-                return none("same");
+                return none("same", true);
             }
             // Another cut, nothing local yet: align where the listener is now, before the whole file loads.
             if has_fp && local.is_none() {
@@ -2124,16 +2129,16 @@ pub async fn align_audio(
                 if let Some((remote_bytes, pieces)) = vad_res {
                     if pieces.is_empty() {
                         save(&align::TimeMap::same(remote_bytes));
-                        return Ok(Aligned { status: "same", map: None, path: None, local_bytes: remote_bytes });
+                        return Ok(Aligned { status: "same", map: None, path: None, local_bytes: remote_bytes, verified: true });
                     }
                     let map = align::TimeMap { play_bytes: remote_bytes, method: "vad".into(), pieces };
                     save(&map);
-                    return Ok(Aligned { status: "aligned", map: Some(map), path: None, local_bytes: remote_bytes });
+                    return Ok(Aligned { status: "aligned", map: Some(map), path: None, local_bytes: remote_bytes, verified: true });
                 }
             }
             // If silent auto-align couldn't confirm via 6 MB VAD, don't force a full episode download or ASR probes.
             if !force {
-                return none("unknown");
+                return none("unknown", false);
             }
         }
 
@@ -2144,7 +2149,7 @@ pub async fn align_audio(
                     if !pieces.is_empty() {
                         let map = align::TimeMap { play_bytes: remote_bytes, method: "probe".into(), pieces };
                         save(&map);
-                        return Ok(Aligned { status: "aligned", map: Some(map), path: None, local_bytes: remote_bytes });
+                        return Ok(Aligned { status: "aligned", map: Some(map), path: None, local_bytes: remote_bytes, verified: true });
                     }
                 }
             }
@@ -2196,6 +2201,7 @@ pub async fn align_audio(
                             map: None,
                             path: Some(path.to_string_lossy().into_owned()),
                             local_bytes: bytes,
+                            verified: true,
                         });
                     }
                     pieces = vad_pieces;
@@ -2224,6 +2230,7 @@ pub async fn align_audio(
                 map: None,
                 path: Some(path.to_string_lossy().into_owned()),
                 local_bytes: bytes,
+                verified: false,
             });
         };
         let map = align::TimeMap { play_bytes: bytes, method: m.into(), pieces };
@@ -2233,6 +2240,173 @@ pub async fn align_audio(
             map: Some(map),
             path: Some(path.to_string_lossy().into_owned()),
             local_bytes: bytes,
+            verified: true,
+        })
+    }
+    .await;
+    ctx.done_with(&job, &cancel);
+    result
+}
+
+/// Aligns an episode's subtitles against a concrete local audio file (used for TED and other sources
+/// that carry a `video_id` but play/calibrate from a locally downloaded audio track).
+pub async fn align_local_audio_file(
+    ctx: &CoreCtx,
+    episode_id: &str,
+    local_path: &Path,
+    playhead: Option<f64>,
+    sink: &dyn ProgressSink,
+) -> Result<Aligned> {
+    if !local_path.is_file() {
+        return Ok(Aligned {
+            status: "unverified",
+            map: None,
+            path: None,
+            local_bytes: 0,
+            verified: false,
+        });
+    }
+    let (ep, aref, cur_rev, transcript_opt) = {
+        let conn = ctx.db.lock();
+        let ep = db::get_episode_resolved(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+        let aref = db::get_blob(&conn, &ep.id, "audio-ref")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<align::AudioRef>(&s).ok());
+        let cur_rev = transcript_created_at(&conn, &ep.id);
+        let transcript_opt = db::get_transcript(&conn, &ep.id).ok().flatten();
+        (ep, aref, cur_rev, transcript_opt)
+    };
+    let episode_id = ep.id.as_str();
+    let bytes = std::fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
+    let path_str = local_path.to_string_lossy().into_owned();
+    let has_fp = aref.as_ref().is_some_and(|a| a.fp.is_some() || a.has_fp);
+    let has_subtitles = transcript_opt.as_ref().is_some_and(|t| t.segments.len() >= 5);
+    if !has_fp && !has_subtitles {
+        return Ok(Aligned {
+            status: "unverified",
+            map: None,
+            path: Some(path_str),
+            local_bytes: bytes,
+            verified: false,
+        });
+    }
+    let job = format!("al:{episode_id}");
+    if ctx.running(&job) {
+        return Ok(Aligned {
+            status: "unknown",
+            map: None,
+            path: Some(path_str),
+            local_bytes: bytes,
+            verified: false,
+        });
+    }
+    let cancel = ctx.job(&job);
+    let result: Result<Aligned> = async {
+        let save = |m: &align::TimeMap| {
+            let conn = ctx.db.lock();
+            let _ = db::set_blob(&conn, episode_id, "tmap", &serde_json::to_string(m).unwrap_or_default());
+            let _ = db::set_blob(&conn, episode_id, "tmap-rev", &cur_rev);
+        };
+        if let Some(a) = &aref {
+            if bytes > 0 && bytes == a.bytes {
+                save(&align::TimeMap::same(bytes));
+                return Ok(Aligned {
+                    status: "same",
+                    map: None,
+                    path: Some(path_str.clone()),
+                    local_bytes: bytes,
+                    verified: true,
+                });
+            }
+        }
+        let secs_est = ep
+            .duration
+            .or_else(|| transcript_opt.as_ref().and_then(|t| t.segments.last().map(|s| s.end)))
+            .unwrap_or(0.0);
+        let mut secs = secs_est;
+        let mut method: Option<&str> = None;
+        let mut pieces: Vec<align::Piece> = Vec::new();
+
+        // Tier 1: Chromaprint fingerprint (when available).
+        if let Some(a) = aref.as_ref().filter(|_| has_fp) {
+            let p2 = local_path.to_path_buf();
+            if let Ok(Ok((fp_secs, play_fp))) = tokio::task::spawn_blocking(move || align::fingerprint_file(&p2)).await {
+                secs = fp_secs;
+                if let Ok(reference) = reference_fp(ctx, episode_id, a).await {
+                    if let Ok(fp_pieces) = align::map_fingerprints(&reference, &play_fp) {
+                        let shared_secs: f64 = fp_pieces.iter().map(|p| p.ref_end - p.ref_start).sum();
+                        if !fp_pieces.is_empty() && shared_secs >= secs.max(60.0) / 3.0 {
+                            let in_step = fp_pieces.len() == 1 && (fp_pieces[0].play_start - fp_pieces[0].ref_start).abs() < 0.3;
+                            if in_step {
+                                save(&align::TimeMap::same(bytes));
+                                return Ok(Aligned {
+                                    status: "same",
+                                    map: None,
+                                    path: Some(path_str.clone()),
+                                    local_bytes: bytes,
+                                    verified: true,
+                                });
+                            }
+                            pieces = fp_pieces;
+                            method = Some("fingerprint");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tier 2: Universal zero-model VAD speech-envelope alignment.
+        if pieces.is_empty() {
+            if let Some(t) = transcript_opt.as_ref() {
+                let p2 = local_path.to_path_buf();
+                let segs = t.segments.clone();
+                if let Ok(Ok(Some(vad_pieces))) = tokio::task::spawn_blocking(move || align::align_file_by_vad(&p2, &segs)).await {
+                    if vad_pieces.is_empty() {
+                        save(&align::TimeMap::same(bytes));
+                        return Ok(Aligned {
+                            status: "same",
+                            map: None,
+                            path: Some(path_str.clone()),
+                            local_bytes: bytes,
+                            verified: true,
+                        });
+                    }
+                    pieces = vad_pieces;
+                    method = Some("vad");
+                }
+            }
+        }
+
+        // Tier 3: Semantic ASR text-probes when a local model is installed.
+        if pieces.is_empty() {
+            if let (Some(probe_model), Some(t)) = (pick_installed_asr_model(&ctx.data, None), transcript_opt.as_ref()) {
+                if let Ok(Some((_, probe_pieces))) = run_staged_probes(ctx, episode_id, Err(local_path), secs.max(30.0), bytes, playhead, &probe_model, t, &cancel, sink).await {
+                    if !probe_pieces.is_empty() {
+                        pieces = probe_pieces;
+                        method = Some("probe");
+                    }
+                }
+            }
+        }
+
+        let (Some(m), false) = (method, pieces.is_empty()) else {
+            return Ok(Aligned {
+                status: "failed",
+                map: None,
+                path: Some(path_str),
+                local_bytes: bytes,
+                verified: false,
+            });
+        };
+        let map = align::TimeMap { play_bytes: bytes, method: m.into(), pieces };
+        save(&map);
+        Ok(Aligned {
+            status: "aligned",
+            map: Some(map),
+            path: Some(path_str),
+            local_bytes: bytes,
+            verified: true,
         })
     }
     .await;
@@ -2246,7 +2420,7 @@ pub async fn align_audio(
 /// Tier 2: zero-model VAD speech-envelope cross-correlation (works even without `audio-ref`!)
 /// Tier 3: semantic ASR text-probes (when `force == true` and a local ASR model is installed)
 pub async fn align_video(ctx: &CoreCtx, episode_id: &str, force: bool) -> Result<Aligned> {
-    let none = |status| Ok(Aligned { status, map: None, path: None, local_bytes: 0 });
+    let none = |status, verified| Ok(Aligned { status, map: None, path: None, local_bytes: 0, verified });
     let (ep, aref, saved, saved_rev, cur_rev, transcript_opt) = {
         let conn = ctx.db.lock();
         let ep = db::get_episode_resolved(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
@@ -2260,13 +2434,13 @@ pub async fn align_video(ctx: &CoreCtx, episode_id: &str, force: bool) -> Result
         (ep, aref, saved, saved_rev, cur_rev, transcript_opt)
     };
     let episode_id = ep.id.as_str();
-    let Some(vid) = ep.video_id.clone() else { return none("same") };
+    let Some(vid) = ep.video_id.clone() else { return none("unverified", false) };
     let has_fp = aref.as_ref().is_some_and(|a| a.fp.is_some() || a.has_fp);
     let has_subtitles = transcript_opt.as_ref().is_some_and(|t| t.segments.len() >= 5);
-    if !has_fp && !has_subtitles { return none("same"); }
+    if !has_fp && !has_subtitles { return none("unverified", false); }
     if let (Some(m), false) = (saved, force) {
         if m.method == "manual" {
-            return Ok(Aligned { status: "manual", map: Some(m), path: None, local_bytes: 0 });
+            return Ok(Aligned { status: "manual", map: Some(m), path: None, local_bytes: 0, verified: false });
         }
         if saved_rev.is_empty() || saved_rev == cur_rev {
             return Ok(Aligned {
@@ -2274,11 +2448,12 @@ pub async fn align_video(ctx: &CoreCtx, episode_id: &str, force: bool) -> Result
                 map: Some(m).filter(|m| !m.pieces.is_empty()),
                 path: None,
                 local_bytes: 0,
+                verified: true,
             });
         }
     }
     let job = format!("alv:{episode_id}");
-    if ctx.running(&job) { return none("unknown"); }
+    if ctx.running(&job) { return none("unknown", false); }
     let cancel = ctx.job(&job);
     let work = ctx.data.join("work").join(format!("alv-{}", uuid::Uuid::new_v4().simple()));
     let result: Result<Aligned> = async {
@@ -2328,9 +2503,9 @@ pub async fn align_video(ctx: &CoreCtx, episode_id: &str, force: bool) -> Result
                             let map = align::TimeMap { play_bytes: 0, method: "fingerprint".into(), pieces: if in_step { vec![] } else { pieces } };
                             save(&map);
                             return Ok(if in_step {
-                                Aligned { status: "same", map: None, path: None, local_bytes: 0 }
+                                Aligned { status: "same", map: None, path: None, local_bytes: 0, verified: true }
                             } else {
-                                Aligned { status: "aligned", map: Some(map), path: None, local_bytes: 0 }
+                                Aligned { status: "aligned", map: Some(map), path: None, local_bytes: 0, verified: true }
                             });
                         }
                     }
@@ -2345,11 +2520,11 @@ pub async fn align_video(ctx: &CoreCtx, episode_id: &str, force: bool) -> Result
                 if vad_pieces.is_empty() {
                     let map = align::TimeMap::same(0);
                     save(&map);
-                    return Ok(Aligned { status: "same", map: None, path: None, local_bytes: 0 });
+                    return Ok(Aligned { status: "same", map: None, path: None, local_bytes: 0, verified: true });
                 }
                 let map = align::TimeMap { play_bytes: 0, method: "vad".into(), pieces: vad_pieces };
                 save(&map);
-                return Ok(Aligned { status: "aligned", map: Some(map), path: None, local_bytes: 0 });
+                return Ok(Aligned { status: "aligned", map: Some(map), path: None, local_bytes: 0, verified: true });
             }
         }
         // Tier 3 (forced only): semantic ASR text-probes when a local model is installed.
@@ -2360,12 +2535,12 @@ pub async fn align_video(ctx: &CoreCtx, episode_id: &str, force: bool) -> Result
                     if !pieces.is_empty() {
                         let map = align::TimeMap { play_bytes: 0, method: "probe".into(), pieces };
                         save(&map);
-                        return Ok(Aligned { status: "aligned", map: Some(map), path: None, local_bytes: 0 });
+                        return Ok(Aligned { status: "aligned", map: Some(map), path: None, local_bytes: 0, verified: true });
                     }
                 }
             }
         }
-        Ok(Aligned { status: "failed", map: None, path: None, local_bytes: 0 })
+        Ok(Aligned { status: "failed", map: None, path: None, local_bytes: 0, verified: false })
     }
     .await;
     let _ = tokio::fs::remove_dir_all(&work).await;
@@ -2532,7 +2707,7 @@ async fn run_asr_pipeline(
     align_override: Option<bool>,
     cancel: &Arc<AtomicBool>,
     sink: &dyn ProgressSink,
-) -> Result<(Transcript, &'static str, String)> {
+) -> Result<(Transcript, &'static str, String, f64)> {
     let spec = asr::resolve(&ctx.data, model).ok_or_else(|| anyhow!("未知模型"))?;
     let model_path = spec.path.clone();
     if cloud.is_none() && !model_path.is_file() {
@@ -2544,7 +2719,7 @@ async fn run_asr_pipeline(
     let mut asr_ctx = build_asr_context(ctx, ep, language);
     asr_ctx.aligner = aligner_for_override(ctx, align_override);
 
-    let out = if let Some(cfg) = cloud {
+    let (out, failed_secs) = if let Some(cfg) = cloud {
         emit_asr(sink, &ep.id, "extract", 0.01, Some("正在解码音频…"), None);
         let samples = decode_16k_fast(ctx, audio, work, cancel).await?;
         let segments = cloud::transcribe_stream(
@@ -2562,7 +2737,7 @@ async fn run_asr_pipeline(
         )
         .await?;
         let lang = detect_transcript_language(&segments, language);
-        asr::WorkerResult { language: lang, segments }
+        (asr::WorkerResult { language: lang, segments }, 0.0)
     } else if spec.engine == "tinyasr" {
         emit_asr(sink, &ep.id, "extract", 0.01, Some("正在解码音频…"), None);
         let samples = decode_16k_fast(ctx, audio, work, cancel).await?;
@@ -2594,7 +2769,7 @@ async fn run_asr_pipeline(
                 emit_asr(sink, &ep.id, "segment", 0.0, None, Some(seg));
             }
         }
-        worker.await??
+        (worker.await??, 0.0)
     } else if matches!(spec.engine, "qwen3" | "sensevoice" | "paraformer") {
         let bin = match asr::find_crispasr(&ctx.data) {
             Some(p) => p,
@@ -2621,7 +2796,7 @@ async fn run_asr_pipeline(
             aligner: if spec.engine == "qwen3" { asr_ctx.aligner.clone() } else { None },
             ..asr_ctx.clone()
         };
-        let segments = asr::run_crispasr_stream_with_backend(
+        let report = asr::run_crispasr_stream_with_backend_report(
             &bin,
             &model_path,
             &samples,
@@ -2634,17 +2809,21 @@ async fn run_asr_pipeline(
             |seg| emit_asr(sink, &ep.id, "segment", 0.0, None, Some(seg)),
         )
         .await?;
-        let lang = detect_transcript_language(&segments, language);
-        asr::WorkerResult { language: lang, segments }
+        let fsecs = report.failed_secs();
+        let lang = detect_transcript_language(&report.segments, language);
+        (asr::WorkerResult { language: lang, segments: report.segments }, fsecs)
     } else {
-        asr::run_worker(audio, &model_path, language, &asr_ctx.prompt, cancel.clone(), |ev| match ev {
-            asr::WorkerEvent::Progress(p) => emit_asr(sink, &ep.id, "transcribe", p, None, None),
-            asr::WorkerEvent::Segment(s) => emit_asr(sink, &ep.id, "segment", 0.0, None, Some(s)),
-        })
-        .await?
+        (
+            asr::run_worker(audio, &model_path, language, &asr_ctx.prompt, cancel.clone(), |ev| match ev {
+                asr::WorkerEvent::Progress(p) => emit_asr(sink, &ep.id, "transcribe", p, None, None),
+                asr::WorkerEvent::Segment(s) => emit_asr(sink, &ep.id, "segment", 0.0, None, Some(s)),
+            })
+            .await?,
+            0.0,
+        )
     };
 
-    finalize_asr_transcript(ctx, ep, out.segments, out.language, &asr_ctx, &spec, cloud, sink)
+    finalize_asr_transcript(ctx, ep, out.segments, out.language, &asr_ctx, &spec, cloud, failed_secs, sink)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2656,8 +2835,9 @@ fn finalize_asr_transcript(
     asr_ctx: &asr::AsrContext,
     spec: &asr::Resolved,
     cloud: Option<&cloud::CloudAsr>,
+    failed_secs: f64,
     sink: &dyn ProgressSink,
-) -> Result<(Transcript, &'static str, String)> {
+) -> Result<(Transcript, &'static str, String, f64)> {
     emit_asr(sink, &ep.id, "postprocess", 0.97, Some("正在整理断句与标点…"), None);
     let echo_of = format!("{} {}", asr_ctx.background, asr_ctx.prompt);
     let heard: Vec<Segment> = raw_segments
@@ -2668,6 +2848,7 @@ fn finalize_asr_transcript(
     if segments.is_empty() {
         return Err(anyhow!("没有识别出文字（可能是纯音乐或静音）"));
     }
+    let is_partial = failed_secs > 2.0;
     let source_kind = if cloud.is_some() { "cloud" } else { "whisper" };
     let engine_label = if cloud.is_some() {
         "cloud"
@@ -2693,11 +2874,25 @@ fn finalize_asr_transcript(
     emit_asr(sink, &ep.id, "saving", 0.99, Some("正在写入字幕…"), None);
     let conn = ctx.db.lock();
     if db::episode_exists(&conn, &target_id)? {
+        if is_partial {
+            let has_complete_existing = db::get_transcript(&conn, &target_id)?
+                .is_some_and(|old| !old.segments.is_empty())
+                && !db::get_blob(&conn, &target_id, "asr-meta")?
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .is_some_and(|v| v["partial"].as_bool() == Some(true));
+            if has_complete_existing {
+                return Err(anyhow!("部分音频识别失败（约 {:.0} 秒），已保留原有完整字幕", failed_secs.round()));
+            }
+        }
         db::save_transcript(&conn, &t)?;
-        let made_by = json!({ "source": engine_label, "model": model_name });
+        let mut made_by = json!({ "source": engine_label, "model": model_name });
+        if is_partial {
+            made_by["partial"] = json!(true);
+            made_by["failedSecs"] = json!((failed_secs * 10.0).round() / 10.0);
+        }
         let _ = db::set_blob(&conn, &target_id, "asr-meta", &made_by.to_string());
     }
-    Ok((t, engine_label, model_name))
+    Ok((t, engine_label, model_name, failed_secs))
 }
 
 fn is_direct_audio_url(url: &str) -> bool {
@@ -2771,7 +2966,7 @@ async fn download_episode_audio_staged(
 }
 
 enum StreamingOutcome {
-    Transcribed(Transcript, &'static str, String, PathBuf),
+    Transcribed(Transcript, &'static str, String, PathBuf, f64),
     DownloadedOnly(PathBuf),
 }
 
@@ -2973,6 +3168,7 @@ async fn run_streaming_transcribe(
     let sem = Arc::new(tokio::sync::Semaphore::new(workers));
     let mut asr_tasks = tokio::task::JoinSet::new();
     let mut batch_count = 0usize;
+    let mut total_submitted_secs = 0.0f64;
     let total_segs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let done_batches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let done_secs_bits = Arc::new(std::sync::atomic::AtomicU64::new(0.0f64.to_bits()));
@@ -3009,6 +3205,7 @@ async fn run_streaming_transcribe(
         let b_offset = batch.offset_secs;
         let b_samples = batch.samples;
         let b_dur = b_samples.len() as f64 / 16_000.0;
+        total_submitted_secs += b_dur;
         let c_opt = cloud_opt.clone();
         let c_key = cloud_key.clone();
         let c_bin = crisp_bin.clone();
@@ -3026,11 +3223,11 @@ async fn run_streaming_transcribe(
 
         asr_tasks.spawn(async move {
             let _permit = permit;
-            let segs = if let Some(cfg) = c_opt {
-                cloud::recognize_single_chunk(&cfg, &c_key, &b_samples, b_offset, &lang_c, &ctx_c, cancel_c).await?
+            let (segs, batch_failed_secs) = if let Some(cfg) = c_opt {
+                (cloud::recognize_single_chunk(&cfg, &c_key, &b_samples, b_offset, &lang_c, &ctx_c, cancel_c).await?, 0.0)
             } else {
                 let bin = c_bin.ok_or_else(|| anyhow!("本机语音识别程序未就绪"))?;
-                asr::transcribe_crispasr_batch(
+                let report = asr::transcribe_crispasr_batch_report(
                     &bin,
                     &m_path,
                     b_idx,
@@ -3044,7 +3241,9 @@ async fn run_streaming_transcribe(
                     cancel_c,
                     |_| {},
                 )
-                .await?
+                .await?;
+                let fsecs = report.failed_secs();
+                (report.segments, fsecs)
             };
 
             let added = segs.len();
@@ -3064,7 +3263,7 @@ async fn run_streaming_transcribe(
             };
             let msg = format!("边下边转中（已出 {cur_total} 条字幕）");
             emit_asr(sink_c.as_ref(), &ep_c, "transcribe", p, Some(&msg), None);
-            Ok::<(usize, Vec<Segment>), anyhow::Error>((b_idx, segs))
+            Ok::<(usize, f64, Vec<Segment>, f64), anyhow::Error>((b_idx, b_dur, segs, batch_failed_secs))
         });
     }
 
@@ -3076,10 +3275,14 @@ async fn run_streaming_transcribe(
     }
 
     let mut ordered_parts: Vec<(usize, Vec<Segment>)> = Vec::with_capacity(batch_count);
+    let mut total_succeeded_secs = 0.0f64;
     let mut first_asr_err: Option<anyhow::Error> = None;
     while let Some(joined) = asr_tasks.join_next().await {
         match joined {
-            Ok(Ok(pair)) => ordered_parts.push(pair),
+            Ok(Ok((idx, dur, segs, fsecs))) => {
+                total_succeeded_secs += (dur - fsecs).max(0.0);
+                ordered_parts.push((idx, segs));
+            }
             Ok(Err(e)) => {
                 if first_asr_err.is_none() {
                     first_asr_err = Some(e);
@@ -3105,11 +3308,12 @@ async fn run_streaming_transcribe(
         }
     }
 
+    let total_failed_secs = (total_submitted_secs - total_succeeded_secs).max(0.0);
     ordered_parts.sort_by_key(|(idx, _)| *idx);
     let mut all_segs: Vec<Segment> = ordered_parts.into_iter().flat_map(|(_, s)| s).collect();
     all_segs.sort_by(|a, b| a.start.total_cmp(&b.start));
     let detected_lang = detect_transcript_language(&all_segs, language);
-    let (t, engine_label, model_name) = finalize_asr_transcript(
+    let (t, engine_label, model_name, failed_secs) = finalize_asr_transcript(
         ctx,
         ep,
         all_segs,
@@ -3117,9 +3321,10 @@ async fn run_streaming_transcribe(
         asr_ctx_arc.as_ref(),
         spec,
         cloud,
+        total_failed_secs,
         sink.as_ref(),
     )?;
-    Ok(StreamingOutcome::Transcribed(t, engine_label, model_name, staging_dest))
+    Ok(StreamingOutcome::Transcribed(t, engine_label, model_name, staging_dest, failed_secs))
 }
 
 /// Whether the listener shares what SubCast makes (Settings, on by default).
@@ -3249,7 +3454,7 @@ async fn transcribe_inner(
     }
     let cancel = ctx.job(episode_id);
     let work = ctx.data.join("work").join(format!("{episode_id}-{}", uuid::Uuid::new_v4().simple()));
-    let result: Result<(Transcript, &'static str, String)> = async {
+    let result: Result<(Transcript, &'static str, String, f64)> = async {
         let _ = tokio::fs::create_dir_all(&work).await;
         emit_asr(sink.as_ref(), episode_id, "download", 0.0, None, None);
         let mut used_podcast_audio = ep.video_id.is_none();
@@ -3339,6 +3544,7 @@ async fn transcribe_inner(
                                         &asr_ctx,
                                         &spec,
                                         Some(cfg),
+                                        0.0,
                                         sink.as_ref(),
                                     );
                                 }
@@ -3367,10 +3573,10 @@ async fn transcribe_inner(
                 )
                 .await?
                 {
-                    StreamingOutcome::Transcribed(t, engine_label, model_name, staging_dest) => {
+                    StreamingOutcome::Transcribed(t, engine_label, model_name, staging_dest, failed_secs) => {
                         save_podcast_audio_ref(ctx, &ep.id, &staging_dest).await;
                         let _ = offline::keep_cached(&ctx.data, &ep.id, &staging_dest);
-                        return Ok((t, engine_label, model_name));
+                        return Ok((t, engine_label, model_name, failed_secs));
                     }
                     StreamingOutcome::DownloadedOnly(dest) => dest,
                 }
@@ -3380,7 +3586,7 @@ async fn transcribe_inner(
         };
         // The recogniser reads `asr_in`; `audio` stays the file that plays, for the fingerprint and the cache.
         let asr_in = decodable_audio(ctx, &audio, &work, &cancel, sink.as_ref(), episode_id).await?;
-        let (t, engine_label, model_name) =
+        let (t, engine_label, model_name, failed_secs) =
             run_asr_pipeline(ctx, &ep, &asr_in, &work, model, language, cloud.as_ref(), align_override, &cancel, sink.as_ref()).await?;
         if used_podcast_audio {
             save_podcast_audio_ref(ctx, &ep.id, &audio).await;
@@ -3392,15 +3598,16 @@ async fn transcribe_inner(
         {
             let _ = offline::keep_cached(&ctx.data, &ep.id, &audio);
         }
-        Ok((t, engine_label, model_name))
+        Ok((t, engine_label, model_name, failed_secs))
     }
     .await;
     let _ = tokio::fs::remove_dir_all(&work).await;
     ctx.done_with(episode_id, &cancel);
 
     match result {
-        Ok((t, engine_label, model_name)) => {
-            if !share_keys.is_empty() {
+        Ok((t, engine_label, model_name, failed_secs)) => {
+            let is_partial = failed_secs > 2.0;
+            if !share_keys.is_empty() && !is_partial {
                 if allow_upload && sharing_on(ctx) {
                     let meta = upload_meta(ctx, &ep, &t, engine_label, model_name);
                     let segs = t.segments.clone();
@@ -3491,7 +3698,7 @@ pub async fn transcribe_local_file_with_align(
     let _ = tokio::fs::remove_dir_all(&work).await;
     ctx.done_with(&ep_id, &cancel);
     match res {
-        Ok((t, _, _)) => {
+        Ok((t, _, _, _)) => {
             if let Some(last) = t.segments.last() {
                 ep.duration = Some(last.end);
                 let mut conn = ctx.db.lock();
@@ -3539,6 +3746,9 @@ pub async fn share_translation(
     };
     let episode_id = ep.id.as_str();
     if !share_on || !matches!(engine, "llm" | "google") {
+        return Ok("skipped".into());
+    }
+    if made_by.as_ref().is_some_and(|m| m["partial"].as_bool() == Some(true)) {
         return Ok("skipped".into());
     }
     let (source, asr_model) = match (t.source.as_str(), &made_by) {
@@ -5006,7 +5216,7 @@ mod library_search_tests {
                 let resp = format!(r#"{{"segments":[{{"text":"{text}","start":0.0,"end":2.0}}]}}"#);
                 let _ = req.respond(tiny_http::Response::from_string(resp));
                 idx += 1;
-                if idx >= 2 {
+                if idx >= 3 {
                     break;
                 }
             }
@@ -5072,8 +5282,9 @@ mod library_search_tests {
         assert!(first_asr_seen.load(Ordering::Relaxed), "ASR should receive Batch 0 before download completes");
         assert!(seg_count.load(Ordering::Relaxed) >= 2, "should emit live segment events");
         match outcome {
-            StreamingOutcome::Transcribed(t, engine, _, _) => {
+            StreamingOutcome::Transcribed(t, engine, _, _, failed_secs) => {
                 assert_eq!(engine, "cloud");
+                assert_eq!(failed_secs, 0.0);
                 assert!(t.segments.len() >= 2, "got {} segments", t.segments.len());
                 assert!(t.segments[0].text.contains("Batch 0"));
             }

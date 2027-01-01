@@ -1,7 +1,7 @@
 /**
  * [INPUT]: depends on AudioPlayer/computed/signal from "nsh", sipApi from "../api/client", toFileUrl from "../utils/desktopFiles", onBeforeTtsStart/sipTts from "../utils/ttsController", notify/openEpisodeFromCommand/translatedTitles/activeEpisodeDetail/episodes/sipSettings/unifiedSettings/updateSipTypography from "./appStore", and EpisodeDetail from "../types"
- * [OUTPUT]: exports GlobalAudioEpisode, globalEpisode, globalEpisodeDetail, globalAudioPlaying, globalAudioBuffering, globalAudioResolving, globalAudioResolvingMeta, globalAudioTime, globalAudioDuration, globalAudioRate, MINI_PLAYER_RATES, isGlobalEpisodeActive, playEpisodeInMiniPlayer, handoffEpisodeToMiniPlayer, toggleGlobalEpisodePlay, pauseGlobalEpisode, seekGlobalEpisode, skipGlobalEpisode, setGlobalAudioRate, stopGlobalEpisode, openGlobalEpisodeDetail, consumeEpisodeHandoff
- * [POS]: Global persistent podcast audio session enabling one-click floating timestamp playback from Learning Assistant and Highlights, seamless background handoff when leaving MediaWorkspace, mutual exclusion with Daily Briefing and read-aloud TTS, and exact-timestamp jump back to the full episode detail view
+ * [OUTPUT]: exports GlobalAudioEpisode, EpisodeHandoff (with optional rate), globalEpisode, globalEpisodeDetail, globalAudioPlaying, globalAudioBuffering, globalAudioResolving, globalAudioResolvingMeta, globalAudioTime, globalAudioDuration, globalAudioRate, MINI_PLAYER_RATES, isGlobalEpisodeActive, registerWorkspacePauseHandler, playEpisodeInMiniPlayer, handoffEpisodeToMiniPlayer, toggleGlobalEpisodePlay, pauseGlobalEpisode, seekGlobalEpisode, skipGlobalEpisode, setGlobalAudioRate, stopGlobalEpisode, openGlobalEpisodeDetail, consumeEpisodeHandoff
+ * [POS]: Global persistent podcast audio session enabling one-click floating timestamp playback from Learning Assistant and Highlights, seamless background handoff when leaving MediaWorkspace, bidirectional mutual exclusion with MediaWorkspace, Daily Briefing, and read-aloud TTS, and exact-timestamp/rate jump back to the full episode detail view
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { AudioPlayer, computed, signal } from "nsh";
@@ -43,6 +43,7 @@ export interface EpisodeHandoff {
   episodeId: string;
   seconds: number;
   autoPlay: boolean;
+  rate?: number;
 }
 
 export const globalEpisode = signal<GlobalAudioEpisode | null>(null);
@@ -61,7 +62,12 @@ export const isGlobalEpisodeActive = computed(
 const pendingEpisodeHandoff = signal<EpisodeHandoff | null>(null);
 
 let player: AudioPlayer | null = null;
+let workspacePauseHandler: (() => void) | null = null;
 let playSeq = 0;
+
+export function registerWorkspacePauseHandler(fn: (() => void) | null) {
+  workspacePauseHandler = fn;
+}
 let resolveSeq = 0;
 let lastSavedAt = 0;
 let lastSavedSec = -1;
@@ -345,6 +351,7 @@ export async function playEpisodeInMiniPlayer(
     resolveSeq++;
     globalAudioResolving.set(false);
     globalAudioResolvingMeta.set(null);
+    workspacePauseHandler?.();
     if (typeof opts?.startSec === "number") {
       seekGlobalEpisode(opts.startSec, { autoPlay: true });
     } else {
@@ -418,6 +425,7 @@ export async function playEpisodeInMiniPlayer(
     return;
   }
 
+  workspacePauseHandler?.();
   globalEpisodeDetail.set(detail);
   const meta = toGlobalEpisode(detail, playableUrl);
   const explicitStart = typeof opts?.startSec === "number";
@@ -469,6 +477,7 @@ export function toggleGlobalEpisodePlay() {
   }
 
   sipTts.stop();
+  workspacePauseHandler?.();
   const dur = globalAudioDuration();
   if (dur > 0 && globalAudioTime() >= dur - 0.5) {
     globalAudioTime.set(0);
@@ -611,6 +620,7 @@ export async function openGlobalEpisodeDetail() {
     episodeId: ep.id,
     seconds,
     autoPlay,
+    rate: globalAudioRate(),
   });
   flushHeartbeat(false);
   persistProgress(true);

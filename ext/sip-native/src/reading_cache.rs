@@ -21,6 +21,8 @@ use std::{
 };
 const DAY: u64 = 86400;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const HIGH_WATER_BYTES: u64 = MAX_BYTES;
+const LOW_WATER_BYTES: u64 = MAX_BYTES * 3 / 4;
 static LOCKS: LazyLock<Vec<tokio::sync::Mutex<()>>> =
     LazyLock::new(|| (0..128).map(|_| tokio::sync::Mutex::new(())).collect());
 static GENERATION: Mutex<u64> = Mutex::new(0);
@@ -53,12 +55,12 @@ fn files(dir: &Path) -> impl Iterator<Item = (PathBuf, u64, Duration)> {
 fn trim(dir: &Path) {
     let mut entries: Vec<_> = files(dir).collect();
     let mut n: u64 = entries.iter().map(|e| e.1).sum();
-    if n <= MAX_BYTES {
+    if n <= HIGH_WATER_BYTES {
         return;
     }
     entries.sort_by_key(|e| std::cmp::Reverse(e.2));
     for (p, size, _) in entries {
-        if n <= MAX_BYTES * 3 / 4 {
+        if n <= LOW_WATER_BYTES {
             break;
         }
         if fs::remove_file(p).is_ok() {
@@ -109,16 +111,22 @@ fn read(path: &Path, ttl: u64) -> Option<(Value, bool)> {
     data.is_object().then_some((data, age >= ttl))
 }
 fn write(path: &Path, v: &Value, g: u64) -> Result<()> {
-    let generation = GENERATION.lock();
-    if *generation != g {
+    if *GENERATION.lock() != g {
         return Ok(());
     }
     let dir = path.parent().context("缺少目录")?;
     ensure!(!dir.is_symlink(), "缓存目录不可用");
     fs::create_dir_all(dir)?;
-    let file = tempfile::NamedTempFile::new_in(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(file.as_file(), v)?;
-    file.persist(path)?;
+    std::io::Write::flush(file.as_file_mut())?;
+    {
+        let generation = GENERATION.lock();
+        if *generation != g {
+            return Ok(());
+        }
+        file.persist(path)?;
+    }
     trim(dir);
     Ok(())
 }
@@ -152,7 +160,9 @@ pub async fn fetch(s: Arc<SipState>, route: &str, book: &str, uid: u64) -> Resul
                 _ => v["items"].as_array().is_some_and(|a| !a.is_empty()) || v["totalCount"] == 0,
             };
             if valid && wr::resolve_weread_api_key(&s).is_some_and(|(a, _)| a == account) {
-                let _ = write(&path, &v, g);
+                let path_clone = path.clone();
+                let v_clone = v.clone();
+                let _ = tokio::task::spawn_blocking(move || write(&path_clone, &v_clone, g)).await;
             }
             Ok::<Value, anyhow::Error>(v)
         }
