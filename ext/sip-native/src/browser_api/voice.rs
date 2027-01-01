@@ -145,10 +145,12 @@ async fn recognize(state: &SipState, id: &str, encoded: &str) -> Result<Value> {
     let cancel = Arc::new(AtomicBool::new(false));
     let segments = if model.engine == "tinyasr" {
         let data_dir = state.subcast.data.clone();
+        let model_id = model.id.to_string();
         let model_path = model.path.clone();
         tokio::task::spawn_blocking(move || {
-            subcast_core::tinyasr_engine::transcribe(
+            subcast_core::tinyasr_engine::transcribe_with_installed_fallback(
                 &data_dir,
+                &model_id,
                 &model_path,
                 &audio,
                 "auto",

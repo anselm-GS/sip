@@ -1,5 +1,5 @@
 //! [INPUT]: timed_pages 读取有时码的节目发言。CoreCtx 提供媒体库和网络配置。download 提供并发断点续传与流式解码。db 提供单集迁移与存储。
-//! [OUTPUT]: llm_chat_with_images 沿用取图阶段的取消标记。转写默认优先检查官方平台字幕，再查共享字幕，并支持并发断点续传、豆包国内直链极速转写与边下边转首批字幕。浏览器本机识别不读取或上传共享字幕。提供订阅、检索、播放、转写和收藏操作。收藏在写事务内检查单集。
+//! [OUTPUT]: llm_chat_with_images 沿用取图阶段的取消标记。转写默认优先检查官方平台字幕，再查共享字幕，并支持并发断点续传、豆包国内直链极速转写与边下边转首批字幕。TinyASR 在所有音视频与片段重转路径上自动识别语种、切换/按需下载对应中英模型并在空结果或失败时回退重试。新增 `transcribe_episode_local_file_with_align` 保留已导入本地单集 ID 不创建重复条目。浏览器本机识别不读取或上传共享字幕。提供订阅、检索、播放、转写和收藏操作。收藏在写事务内检查单集。
 //! [POS]: 桌面端与命令行共享业务入口。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 use crate::ctx::{apply_remote_config, apply_runtime_settings, CoreCtx, ProgressEvent, ProgressSink};
@@ -1209,29 +1209,20 @@ pub async fn retranscribe_clip(
             if spec.engine == "tinyasr" {
                 report(0.16, "正在解码片段音频…");
                 let wav_src = wav.clone();
-                let samples = tokio::task::spawn_blocking(move || asr::decode_16k_mono(&wav_src)).await??;
-                let data_dir = ctx.data.clone();
-                let model_path = spec.path.clone();
-                let lang = language.to_string();
-                let asr_ctx = asr_ctx.clone();
-                let c = cancel.clone();
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<f64>();
-                let worker = tokio::task::spawn_blocking(move || {
-                    crate::tinyasr_engine::transcribe(
-                        &data_dir,
-                        &model_path,
-                        &samples,
-                        &lang,
-                        &asr_ctx,
-                        c,
-                        |p| { let _ = tx.send(p); },
-                        |_| {},
-                    )
-                });
-                while let Some(p) = rx.recv().await {
-                    report(0.2 + p * 0.78, "TinyASR 极速识别中…");
-                }
-                worker.await??.segments
+                let samples = Arc::new(tokio::task::spawn_blocking(move || asr::decode_16k_mono(&wav_src)).await??);
+                let (res, _used_spec) = run_tinyasr_pipeline(
+                    ctx,
+                    samples,
+                    &spec,
+                    language,
+                    &asr_ctx,
+                    &cancel,
+                    |_stage, _p, msg| report(0.18, msg),
+                    |p| report(0.2 + p * 0.78, "TinyASR 极速识别中…"),
+                    |_| {},
+                )
+                .await?;
+                res.segments
             } else if spec.engine == "qwen3" {
                 let bin = match asr::find_crispasr(&ctx.data) {
                     Some(p) => p,
@@ -1772,11 +1763,13 @@ async fn run_probe_from_pcms(
         Err(err) => Err(err),
         Ok(()) if spec.engine == "tinyasr" => {
             let data_dir = ctx.data.clone();
+            let model_id = spec.id.to_string();
             let model_path = spec.path.clone();
             let lang = t.language.clone();
             tokio::task::spawn_blocking(move || {
-                crate::tinyasr_engine::transcribe(
+                crate::tinyasr_engine::transcribe_with_installed_fallback(
                     &data_dir,
+                    &model_id,
                     &model_path,
                     &all,
                     &lang,
@@ -2521,6 +2514,250 @@ async fn decode_16k_fast(
     asr::decode_16k_isolated(audio, work, cancel).await
 }
 
+fn has_usable_segments(segments: &[Segment], asr_ctx: &asr::AsrContext) -> bool {
+    let echo_of = format!("{} {}", asr_ctx.background, asr_ctx.prompt);
+    let heard: Vec<Segment> = segments
+        .iter()
+        .filter(|s| !asr_context::is_echo(&s.text, &echo_of))
+        .cloned()
+        .collect();
+    !transcript::resegment(transcript::clean(heard)).is_empty()
+}
+
+fn tinyasr_model_size_hint(model_id: &str) -> &'static str {
+    if model_id == crate::tinyasr_engine::MODEL_ZH {
+        "36 MB"
+    } else {
+        "32 MB"
+    }
+}
+
+fn tinyasr_model_display(model_id: &str) -> &'static str {
+    if model_id == crate::tinyasr_engine::MODEL_ZH {
+        "TinyASR 中文模型"
+    } else {
+        "TinyASR 英文模型"
+    }
+}
+
+async fn run_tinyasr_once(
+    data_dir: PathBuf,
+    model_path: PathBuf,
+    samples: Arc<Vec<f32>>,
+    lang: String,
+    asr_ctx: asr::AsrContext,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: impl FnMut(f64),
+    mut on_segment: impl FnMut(Segment),
+) -> Result<asr::WorkerResult> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Option<f64>, Option<Segment>)>();
+    let worker = tokio::task::spawn_blocking(move || {
+        let tx_p = tx.clone();
+        let tx_s = tx;
+        crate::tinyasr_engine::transcribe(
+            &data_dir,
+            &model_path,
+            &samples,
+            &lang,
+            &asr_ctx,
+            cancel,
+            |p| { let _ = tx_p.send((Some(p), None)); },
+            |seg| { let _ = tx_s.send((None, Some(seg))); },
+        )
+    });
+    while let Some((p, seg)) = rx.recv().await {
+        if let Some(p) = p {
+            on_progress(p);
+        }
+        if let Some(seg) = seg {
+            on_segment(seg);
+        }
+    }
+    worker.await?
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_tinyasr_pipeline(
+    ctx: &CoreCtx,
+    samples: Arc<Vec<f32>>,
+    spec: &asr::Resolved,
+    language: &str,
+    asr_ctx: &asr::AsrContext,
+    cancel: &Arc<AtomicBool>,
+    mut on_status: impl FnMut(&str, f64, &str),
+    mut on_progress: impl FnMut(f64),
+    mut on_segment: impl FnMut(Segment),
+) -> Result<(asr::WorkerResult, asr::Resolved)> {
+    let sibling_id = crate::tinyasr_engine::sibling_model_id(&spec.id);
+    let sibling_installed = sibling_id
+        .and_then(|sid| asr::resolve(&ctx.data, sid))
+        .is_some_and(|s| s.path.is_file());
+
+    let req_auto = language.trim().is_empty() || language.eq_ignore_ascii_case("auto");
+    let detected = if sibling_id.is_some() && req_auto {
+        let samples_for_lid = Arc::clone(&samples);
+        tokio::task::spawn_blocking(move || crate::tinyasr_engine::detect_tinyasr_language(&samples_for_lid))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let route = crate::tinyasr_engine::decide_tinyasr_route(
+        &spec.id,
+        language,
+        detected.as_ref().map(|(l, p, a)| (l.as_str(), *p, *a)),
+        sibling_installed,
+    );
+
+    let mut active_spec = spec.clone();
+    let mut active_lang = language.to_string();
+
+    if route.switched {
+        let target_id = route.target_model.as_str();
+        let target_label = tinyasr_model_display(target_id);
+        let size_hint = tinyasr_model_size_hint(target_id);
+        let existing_target = asr::resolve(&ctx.data, target_id).filter(|s| s.path.is_file());
+        if let Some(target_spec) = existing_target {
+            let msg = if target_id == crate::tinyasr_engine::MODEL_ZH {
+                "检测到中文语音，自动切换 TinyASR 中文模型识别…"
+            } else {
+                "检测到外语语音，自动切换 TinyASR 英文模型识别…"
+            };
+            on_status("transcribe", 0.0, msg);
+            active_spec = target_spec;
+            active_lang = if (target_id == crate::tinyasr_engine::MODEL_ZH && crate::tinyasr_engine::is_zh_lang(language))
+                || (target_id == crate::tinyasr_engine::MODEL_EN && crate::tinyasr_engine::is_en_ru_uk_lang(language))
+            {
+                language.to_string()
+            } else {
+                "auto".to_string()
+            };
+        } else if route.auto_download {
+            let dl_msg = if target_id == crate::tinyasr_engine::MODEL_ZH {
+                format!("检测到中文语音，正在自动下载 {target_label} ({size_hint})…")
+            } else {
+                format!("检测到外语语音，正在自动下载 {target_label} ({size_hint})…")
+            };
+            on_status("download", 0.0, &dl_msg);
+            let dl_res = asr::download_model(&ctx.data, target_id, cancel, true, |got, total| {
+                let frac = total.map(|t| got as f64 / t.max(1) as f64).unwrap_or(0.0);
+                on_status("download", frac, &dl_msg);
+            })
+            .await;
+            match dl_res {
+                Ok(()) => {
+                    if let Some(target_spec) = asr::resolve(&ctx.data, target_id).filter(|s| s.path.is_file()) {
+                        active_spec = target_spec;
+                        active_lang = "auto".to_string();
+                    }
+                }
+                Err(_) if cancel.load(Ordering::Relaxed) => {
+                    return Err(anyhow!("已取消"));
+                }
+                Err(err) if route.confidence >= 0.70 => {
+                    return if target_id == crate::tinyasr_engine::MODEL_ZH {
+                        Err(anyhow!(
+                            "检测到中文语音，但 TinyASR 中文模型尚未安装且自动下载失败（{err}），请联网下载 TinyASR 中文极速或切换其他模型"
+                        ))
+                    } else {
+                        Err(anyhow!(
+                            "检测到外语语音，但 TinyASR 英文模型尚未安装且自动下载失败（{err}），请联网下载 TinyASR 英文极速或切换其他模型"
+                        ))
+                    };
+                }
+                Err(_) => {
+                    // Lower confidence (0.50–0.70): proceed with the originally selected model
+                }
+            }
+        }
+    }
+
+    let primary_res = run_tinyasr_once(
+        ctx.data.clone(),
+        active_spec.path.clone(),
+        Arc::clone(&samples),
+        active_lang,
+        asr_ctx.clone(),
+        cancel.clone(),
+        &mut on_progress,
+        &mut on_segment,
+    )
+    .await;
+
+    let primary_usable = primary_res
+        .as_ref()
+        .is_ok_and(|r| has_usable_segments(&r.segments, asr_ctx));
+
+    if !primary_usable && !cancel.load(Ordering::Relaxed) {
+        if let Some(fallback_id) = crate::tinyasr_engine::sibling_model_id(&active_spec.id) {
+            let fb_label = tinyasr_model_display(fallback_id);
+            let retry_msg = if fallback_id == crate::tinyasr_engine::MODEL_ZH {
+                "TinyASR 英文模型未识别出有效字幕，尝试使用 TinyASR 中文模型重新识别…"
+            } else {
+                "TinyASR 中文模型未识别出有效字幕，尝试使用 TinyASR 英文模型重新识别…"
+            };
+            on_status("transcribe", 0.0, retry_msg);
+            let mut fallback_spec = asr::resolve(&ctx.data, fallback_id).filter(|s| s.path.is_file());
+            let mut dl_err: Option<anyhow::Error> = None;
+            if fallback_spec.is_none() {
+                let dl_msg = format!(
+                    "正在自动下载 {fb_label} ({}) 用于重试…",
+                    tinyasr_model_size_hint(fallback_id)
+                );
+                on_status("download", 0.0, &dl_msg);
+                match asr::download_model(&ctx.data, fallback_id, cancel, true, |got, total| {
+                    let frac = total.map(|t| got as f64 / t.max(1) as f64).unwrap_or(0.0);
+                    on_status("download", frac, &dl_msg);
+                })
+                .await
+                {
+                    Ok(()) => {
+                        fallback_spec = asr::resolve(&ctx.data, fallback_id).filter(|s| s.path.is_file());
+                    }
+                    Err(_) if cancel.load(Ordering::Relaxed) => {
+                        return Err(anyhow!("已取消"));
+                    }
+                    Err(e) => {
+                        dl_err = Some(e);
+                    }
+                }
+            }
+            if let Some(fb_spec) = fallback_spec {
+                let retry_res = run_tinyasr_once(
+                    ctx.data.clone(),
+                    fb_spec.path.clone(),
+                    samples,
+                    "auto".to_string(),
+                    asr_ctx.clone(),
+                    cancel.clone(),
+                    &mut on_progress,
+                    &mut on_segment,
+                )
+                .await;
+                match retry_res {
+                    Ok(res) if has_usable_segments(&res.segments, asr_ctx) => {
+                        return Ok((res, fb_spec));
+                    }
+                    Err(_) if cancel.load(Ordering::Relaxed) => {
+                        return Err(anyhow!("已取消"));
+                    }
+                    _ => {}
+                }
+            } else if let Some(err) = dl_err {
+                if primary_res.is_ok() {
+                    return Err(anyhow!(
+                        "当前 TinyASR 模型未识别出有效字幕，且自动下载 {fb_label} 重试失败（{err}），请联网下载后重试或切换其他模型"
+                    ));
+                }
+            }
+        }
+    }
+
+    primary_res.map(|r| (r, active_spec))
+}
+
 async fn run_asr_pipeline(
     ctx: &CoreCtx,
     ep: &Episode,
@@ -2544,7 +2781,7 @@ async fn run_asr_pipeline(
     let mut asr_ctx = build_asr_context(ctx, ep, language);
     asr_ctx.aligner = aligner_for_override(ctx, align_override);
 
-    let out = if let Some(cfg) = cloud {
+    let (out, effective_spec) = if let Some(cfg) = cloud {
         emit_asr(sink, &ep.id, "extract", 0.01, Some("正在解码音频…"), None);
         let samples = decode_16k_fast(ctx, audio, work, cancel).await?;
         let segments = cloud::transcribe_stream(
@@ -2562,39 +2799,22 @@ async fn run_asr_pipeline(
         )
         .await?;
         let lang = detect_transcript_language(&segments, language);
-        asr::WorkerResult { language: lang, segments }
+        (asr::WorkerResult { language: lang, segments }, spec.clone())
     } else if spec.engine == "tinyasr" {
         emit_asr(sink, &ep.id, "extract", 0.01, Some("正在解码音频…"), None);
-        let samples = decode_16k_fast(ctx, audio, work, cancel).await?;
-        let data_dir = ctx.data.clone();
-        let mp = model_path.clone();
-        let lang = language.to_string();
-        let ctx_clone = asr_ctx.clone();
-        let cancel_clone = cancel.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Option<f64>, Option<Segment>)>();
-        let worker = tokio::task::spawn_blocking(move || {
-            let tx_p = tx.clone();
-            let tx_s = tx;
-            crate::tinyasr_engine::transcribe(
-                &data_dir,
-                &mp,
-                &samples,
-                &lang,
-                &ctx_clone,
-                cancel_clone,
-                |p| { let _ = tx_p.send((Some(p), None)); },
-                |seg| { let _ = tx_s.send((None, Some(seg))); },
-            )
-        });
-        while let Some((p, seg)) = rx.recv().await {
-            if let Some(p) = p {
-                emit_asr(sink, &ep.id, "transcribe", p, None, None);
-            }
-            if let Some(seg) = seg {
-                emit_asr(sink, &ep.id, "segment", 0.0, None, Some(seg));
-            }
-        }
-        worker.await??
+        let samples = Arc::new(decode_16k_fast(ctx, audio, work, cancel).await?);
+        run_tinyasr_pipeline(
+            ctx,
+            samples,
+            &spec,
+            language,
+            &asr_ctx,
+            cancel,
+            |stage, p, msg| emit_asr(sink, &ep.id, stage, p, Some(msg), None),
+            |p| emit_asr(sink, &ep.id, "transcribe", p, None, None),
+            |seg| emit_asr(sink, &ep.id, "segment", 0.0, None, Some(seg)),
+        )
+        .await?
     } else if matches!(spec.engine, "qwen3" | "sensevoice" | "paraformer") {
         let bin = match asr::find_crispasr(&ctx.data) {
             Some(p) => p,
@@ -2635,16 +2855,17 @@ async fn run_asr_pipeline(
         )
         .await?;
         let lang = detect_transcript_language(&segments, language);
-        asr::WorkerResult { language: lang, segments }
+        (asr::WorkerResult { language: lang, segments }, spec.clone())
     } else {
-        asr::run_worker(audio, &model_path, language, &asr_ctx.prompt, cancel.clone(), |ev| match ev {
+        let res = asr::run_worker(audio, &model_path, language, &asr_ctx.prompt, cancel.clone(), |ev| match ev {
             asr::WorkerEvent::Progress(p) => emit_asr(sink, &ep.id, "transcribe", p, None, None),
             asr::WorkerEvent::Segment(s) => emit_asr(sink, &ep.id, "segment", 0.0, None, Some(s)),
         })
-        .await?
+        .await?;
+        (res, spec.clone())
     };
 
-    finalize_asr_transcript(ctx, ep, out.segments, out.language, &asr_ctx, &spec, cloud, sink)
+    finalize_asr_transcript(ctx, ep, out.segments, out.language, &asr_ctx, &effective_spec, cloud, sink)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3442,9 +3663,12 @@ pub async fn transcribe_local_file(
     transcribe_local_file_with_align(ctx, file_path, model, language, cloud, None, sink).await
 }
 
-/// Same as `transcribe_local_file` with an optional per-run forced-aligner override (`Some(false)` = Fast Mode).
-pub async fn transcribe_local_file_with_align(
+/// Transcribes a local file directly against an existing episode record so imported local items
+/// keep their canonical `episode.id`, title, origin, and metadata without creating a duplicate row.
+#[allow(clippy::too_many_arguments)]
+pub async fn transcribe_episode_local_file_with_align(
     ctx: &CoreCtx,
+    episode_id: &str,
     file_path: &Path,
     model: &str,
     language: &str,
@@ -3456,27 +3680,9 @@ pub async fn transcribe_local_file_with_align(
     if !canonical.is_file() {
         return Err(anyhow!("找不到本地文件")); // i18n-ignore
     }
-    let path_str = canonical.to_string_lossy().into_owned();
-    let title = canonical
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Local Audio")
-        .to_string();
-    let ep_id = short_hash(&format!("local:{path_str}"), 20);
-    let mut ep = Episode {
-        id: ep_id.clone(),
-        show_id: "single".into(),
-        guid: format!("local:{path_str}"),
-        title,
-        published: Some(now_ms()),
-        audio_url: Some(path_str),
-        ..Default::default()
-    };
-    {
-        let mut conn = ctx.db.lock();
-        db::upsert_episodes(&mut conn, std::slice::from_ref(&ep))?;
-    }
+    let ep = db::get_episode_resolved(&ctx.db.lock(), episode_id)?
+        .ok_or_else(|| anyhow!("节目不存在"))?;
+    let ep_id = ep.id.clone();
     let spec = asr::resolve(&ctx.data, model).ok_or_else(|| anyhow!("未知模型"))?;
     if cloud.is_none() && !spec.path.is_file() {
         return Err(anyhow!("请先下载识别模型"));
@@ -3493,9 +3699,83 @@ pub async fn transcribe_local_file_with_align(
     match res {
         Ok((t, _, _)) => {
             if let Some(last) = t.segments.last() {
-                ep.duration = Some(last.end);
-                let mut conn = ctx.db.lock();
-                let _ = db::upsert_episodes(&mut conn, std::slice::from_ref(&ep));
+                let conn = ctx.db.lock();
+                let _ = conn.execute(
+                    "UPDATE episodes SET duration=?2 WHERE id=?1 AND COALESCE(duration, 0) <= 0",
+                    rusqlite::params![&ep_id, last.end],
+                );
+            }
+            emit_asr(sink, &ep_id, "done", 1.0, None, None);
+            Ok((db::get_episode(&ctx.db.lock(), &ep_id)?.unwrap_or(ep), t))
+        }
+        Err(err) => {
+            emit_asr(sink, &ep_id, "error", 0.0, Some(&err.to_string()), None);
+            Err(err)
+        }
+    }
+}
+
+/// Same as `transcribe_local_file` with an optional per-run forced-aligner override (`Some(false)` = Fast Mode).
+pub async fn transcribe_local_file_with_align(
+    ctx: &CoreCtx,
+    file_path: &Path,
+    model: &str,
+    language: &str,
+    cloud: Option<cloud::CloudAsr>,
+    align_override: Option<bool>,
+    sink: &dyn ProgressSink,
+) -> Result<(Episode, Transcript)> {
+    let canonical = std::fs::canonicalize(file_path).with_context(|| format!("找不到本地文件: {}", file_path.display()))?; // i18n-ignore (CLI local file)
+    if !canonical.is_file() {
+        return Err(anyhow!("找不到本地文件")); // i18n-ignore
+    }
+    let path_str = canonical.to_string_lossy().into_owned();
+    let ep_id = short_hash(&format!("local:{path_str}"), 20);
+    let ep = {
+        let mut conn = ctx.db.lock();
+        if let Some(existing) = db::get_episode(&conn, &ep_id)? {
+            existing
+        } else {
+            let title = canonical
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Local Audio")
+                .to_string();
+            let ep = Episode {
+                id: ep_id.clone(),
+                show_id: "single".into(),
+                guid: format!("local:{path_str}"),
+                title,
+                published: Some(now_ms()),
+                audio_url: Some(path_str),
+                ..Default::default()
+            };
+            db::upsert_episodes(&mut conn, std::slice::from_ref(&ep))?;
+            ep
+        }
+    };
+    let spec = asr::resolve(&ctx.data, model).ok_or_else(|| anyhow!("未知模型"))?;
+    if cloud.is_none() && !spec.path.is_file() {
+        return Err(anyhow!("请先下载识别模型"));
+    }
+    if ctx.running(&ep_id) {
+        return Err(anyhow!("这一集正在转写"));
+    }
+    let cancel = ctx.job(&ep_id);
+    let work = ctx.data.join("work").join(format!("{ep_id}-{}", uuid::Uuid::new_v4().simple()));
+    let _ = tokio::fs::create_dir_all(&work).await;
+    let res = run_asr_pipeline(ctx, &ep, &canonical, &work, model, language, cloud.as_ref(), align_override, &cancel, sink).await;
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    ctx.done_with(&ep_id, &cancel);
+    match res {
+        Ok((t, _, _)) => {
+            if let Some(last) = t.segments.last() {
+                let conn = ctx.db.lock();
+                let _ = conn.execute(
+                    "UPDATE episodes SET duration=?2 WHERE id=?1 AND COALESCE(duration, 0) <= 0",
+                    rusqlite::params![&ep_id, last.end],
+                );
             }
             emit_asr(sink, &ep_id, "done", 1.0, None, None);
             Ok((db::get_episode(&ctx.db.lock(), &ep_id)?.unwrap_or(ep), t))

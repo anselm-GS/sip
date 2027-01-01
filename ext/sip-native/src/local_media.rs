@@ -594,4 +594,97 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn transcribing_managed_local_episode_preserves_id_and_populates_detail() -> Result<()> {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir()?;
+        let state = Arc::new(crate::test_state::make_test_state(dir.path()));
+        crate::transcript_history::install(&state.subcast.db.lock())?;
+
+        // Create a valid 1-second 16 kHz mono WAV file
+        let src_wav = dir.path().join("sip 学习助手-发布版.wav");
+        let samples: Vec<f32> = (0..16_000)
+            .map(|i| ((i as f32 * 440.0 * 2.0 * std::f32::consts::PI) / 16_000.0).sin() * 0.25)
+            .collect();
+        fs::write(&src_wav, subcast_core::cloud::wav_bytes(&samples, 16_000))?;
+
+        let imported = import_local_files(
+            state.clone(),
+            vec![src_wav.to_string_lossy().into_owned()],
+            "managed",
+        )?;
+        let ep_id = imported["imported"][0]["episode"]["id"]
+            .as_str()
+            .expect("imported episode id")
+            .to_string();
+        let managed_path = {
+            let conn = state.subcast.db.lock();
+            let ep = db::get_episode_resolved(&conn, &ep_id)?.expect("episode in db");
+            resolve_local_file_path(&conn, &state.subcast.data, &ep).expect("managed path")
+        };
+        let ghost_id = short_hash(&format!("local:{}", managed_path.canonicalize()?.display()), 20);
+        assert_ne!(ep_id, ghost_id, "managed local episode id must differ from raw local: path hash");
+
+        // Spawn a minimal OpenAI-compatible mock ASR server
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 65536];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"segments":[{"start":0.0,"end":1.0,"text":"你好，这是本地测试字幕"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cloud_cfg = subcast_core::cloud::CloudAsr {
+            id: "mock-local-test".into(),
+            protocol: "openai".into(),
+            base_url: format!("http://{addr}"),
+            model: "whisper-1".into(),
+            chunk_secs: Some(30.0),
+            needs_key: Some(false),
+        };
+
+        let (_, transcript) = state.rt.block_on(
+            subcast_core::ops::transcribe_episode_local_file_with_align(
+                &state.subcast,
+                &ep_id,
+                &managed_path,
+                "base",
+                "auto",
+                Some(cloud_cfg),
+                None,
+                &subcast_core::ctx::NoopSink,
+            ),
+        )?;
+        let _ = server.join();
+        assert_eq!(transcript.episode_id, ep_id);
+        assert!(!transcript.segments.is_empty());
+
+        let count: i64 = state
+            .subcast
+            .db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get(0))?;
+        assert_eq!(count, 1, "must not create a duplicate ghost episode row");
+
+        let detail = crate::media::get_episode_detail(&state, &ep_id)?;
+        assert_eq!(detail["episode"]["id"].as_str(), Some(ep_id.as_str()));
+        assert_eq!(detail["episode"]["origin"].as_str(), Some("local"));
+        assert_eq!(detail["episode"]["title"].as_str(), Some("sip 学习助手-发布版"));
+        assert!(detail["episode"]["duration"].as_f64().unwrap_or(0.0) > 0.0);
+        assert_eq!(
+            detail["transcript"]["segments"][0]["text"].as_str(),
+            Some("你好，这是本地测试字幕")
+        );
+        Ok(())
+    }
 }

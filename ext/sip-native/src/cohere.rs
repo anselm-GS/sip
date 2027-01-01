@@ -1,6 +1,6 @@
 /**
  * [INPUT]: TED 音频沿用当前资料目录中的工具。Sip 数据目录、transcription 暂停标记、Zap 现有权重和 SubCast 的音频缓存与子进程协议。
- * [OUTPUT]: 按录音时间上报转写片段。语音输入复用已装模型，临时文件不进入节目库。提供 Apple 芯片 Mac 与 Windows x64 的 Cohere 模型清单、校验下载（Windows 拉取官方 cpu-vulkan 运行时归档并在失败时回退 CPU）、节目与文件转写（含双路并行失败自动退回单进程兜底）。
+ * [OUTPUT]: 按录音时间上报转写片段。语音输入复用已装模型，临时文件不进入节目库。提供 Apple 芯片 Mac 与 Windows x64 的 Cohere 模型清单、校验下载（Windows 拉取官方 cpu-vulkan 运行时归档并在失败时回退 CPU）、节目、已有本地单集（`episode_file` 保留原单集 ID）与独立文件转写（含双路并行失败自动退回单进程兜底）。
  * [POS]: Sip 单独保存模型选择。转写结果写入共享字幕库。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -1043,6 +1043,36 @@ pub async fn episode(
     state.vectors.notify_asr_active(true);
     let _asr_guard = AsrActiveGuard(state);
     recognize(state, &ep, None, lang, sink).await
+}
+
+pub async fn episode_file(
+    state: &SipState,
+    episode_id: &str,
+    path: &Path,
+    lang: &str,
+    sink: &dyn ProgressSink,
+) -> Result<Transcript> {
+    let path = strip_verbatim_prefix(&path.canonicalize().context("找不到文件")?);
+    ensure!(path.is_file(), "请选择音视频文件");
+    let ctx = &state.subcast;
+    let ep = db::get_episode_resolved(&ctx.db.lock(), episode_id)?.context("找不到这期节目")?;
+    struct AsrActiveGuard<'a>(&'a SipState);
+    impl Drop for AsrActiveGuard<'_> {
+        fn drop(&mut self) {
+            self.0.vectors.notify_asr_active(false);
+        }
+    }
+    state.vectors.notify_asr_active(true);
+    let _asr_guard = AsrActiveGuard(state);
+    let t = recognize(state, &ep, Some(&path), lang, sink).await?;
+    if let Some(last) = t.segments.last() {
+        let conn = ctx.db.lock();
+        let _ = conn.execute(
+            "UPDATE episodes SET duration=?2 WHERE id=?1 AND COALESCE(duration, 0) <= 0",
+            rusqlite::params![&ep.id, last.end],
+        );
+    }
+    Ok(t)
 }
 
 pub async fn file(

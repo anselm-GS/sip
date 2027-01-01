@@ -2223,10 +2223,15 @@ export function startTaskPolling() {
             if (openEp && (t.id === `transcribe:${openEp}` || t.id === `translate:${openEp}` || t.id === `proofread:${openEp}`)) {
               void openEpisode(openEp);
             }
-            if (t.kind === "model") {
+            if (t.kind === "model" || t.kind === "transcribe") {
               void reloadSettings();
             }
-            if (t.kind === "transcribe" && activeChannel().mode === "media") {
+            if (
+              t.kind === "transcribe" &&
+              (activeChannel().mode === "media" ||
+                activeChannel().mode === "clips" ||
+                activeChannel().mode === "bookmarks")
+            ) {
               void loadCurrentStream(false);
             }
           }

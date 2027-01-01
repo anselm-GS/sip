@@ -1,5 +1,5 @@
-//! [INPUT]: microphone 独占麦克风。asr 和 cloud 转写 16 kHz 单声道语音。
-//! [OUTPUT]: 提供跟读录音与打分、分段拼接。语音输入单独解析用户选择的服务。
+//! [INPUT]: microphone 独占麦克风。asr、tinyasr_engine 和 cloud 转写 16 kHz 单声道语音。
+//! [OUTPUT]: 提供跟读录音与打分、分段拼接（TinyASR 优先自动切换已装中英模型并空结果回退）。语音输入单独解析用户选择的服务。
 //! [POS]: 跟读可按可用性回退。输入框只向已选服务发送口述音频。
 //! [PROTOCOL]: Update this header on change, then check AGENTS.md
 use crate::ctx::CoreCtx;
@@ -192,11 +192,13 @@ pub async fn recognize(
             std::fs::create_dir_all(&work.0)?;
             if model.engine == "tinyasr" {
                 let data_dir = ctx.data.clone();
+                let model_id = model.id.to_string();
                 let model_path = model.path.clone();
                 let lang = language.to_string();
                 let res = tokio::task::spawn_blocking(move || {
-                    crate::tinyasr_engine::transcribe(
+                    crate::tinyasr_engine::transcribe_with_installed_fallback(
                         &data_dir,
+                        &model_id,
                         &model_path,
                         &pcm,
                         &lang,
