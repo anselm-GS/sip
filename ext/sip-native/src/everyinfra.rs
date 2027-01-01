@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on state::SipState, social::{get_secret, domain_from_url, plain_social_text_to_html, proxy_if_needed, SocialPostMeta, SocialSearchPerson, SocialVideoMeta}, rss_api::sha256_short, rss_db::RssArticle, social_discover::SocialContentItem, wechat_mp::{WechatSearchAccount, WechatSearchArticle}, chrono, once_cell, parking_lot, reqwest, serde_json
- * [OUTPUT]: exports EveryInfra API client (KEY_EVERYINFRA_KEY, is_configured, validate_key_format, test_connection, call_social, call_search), subscription timeline fetchers (Telegram, Threads, Medium, Google News, X, Weibo, Zhihu, Reddit, Xiaohongshu, WeChat OA), account/publication searchers, web/news/scholar/forum/semantic + social content searchers, fetch_wechat_article_extracted (cloud WeChat article fulltext fallback), and single-URL clip fallback
+ * [OUTPUT]: exports EveryInfra API client (KEY_EVERYINFRA_KEY, is_configured, validate_key_format, test_connection, call_social, call_search), subscription timeline fetchers (Telegram, Threads, Medium, Google News, X, Weibo, Zhihu, Reddit, Xiaohongshu), raw WeChat OA timeline fetcher (fetch_wechat_account_articles_raw), account/publication searchers, web/news/scholar/forum/semantic + social content searchers, fetch_wechat_article_extracted (cloud WeChat article fulltext fallback), and single-URL clip fallback
  * [POS]: Unified EveryInfra data & search adapter inside ext/sip-native with dedicated 45s HTTP client, fresh-socket retry, direct fallback, 10-min memory TTL cache and clear Chinese error reporting
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -232,7 +232,37 @@ pub fn validate_key_format(raw: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+static TEST_BASE_URL_OVERRIDE: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
+
+#[cfg(test)]
+pub(crate) static TEST_BASE_URL_LOCK: Lazy<tokio::sync::Mutex<()>> =
+    Lazy::new(|| tokio::sync::Mutex::new(()));
+
+#[cfg(test)]
+pub(crate) struct TestBaseUrlGuard;
+
+#[cfg(test)]
+impl Drop for TestBaseUrlGuard {
+    fn drop(&mut self) {
+        *TEST_BASE_URL_OVERRIDE.write() = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn override_base_url_for_test(url: impl Into<String>) -> TestBaseUrlGuard {
+    *TEST_BASE_URL_OVERRIDE.write() = Some(url.into());
+    TestBaseUrlGuard
+}
+
 fn api_base_url() -> String {
+    #[cfg(test)]
+    if let Some(ref custom) = *TEST_BASE_URL_OVERRIDE.read() {
+        let trimmed = custom.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
     if let Ok(custom) = std::env::var("EVERYINFRA_BASE_URL") {
         let trimmed = custom.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
@@ -1145,22 +1175,109 @@ pub async fn fetch_xiaohongshu_user_posts(
     ))
 }
 
-pub async fn fetch_wechat_account_articles(
+#[derive(Clone, Debug)]
+pub struct EveryInfraWechatArticle {
+    pub title: String,
+    pub link: String,
+    pub digest: String,
+    pub cover: Option<String>,
+    pub published_ts: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EveryInfraWechatTimeline {
+    pub account_name: Option<String>,
+    pub account_ghid: Option<String>,
+    pub avatar_url: Option<String>,
+    pub articles: Vec<EveryInfraWechatArticle>,
+}
+
+pub async fn fetch_wechat_account_articles_raw(
     state: &SipState,
-    feed_id: &str,
     account: &str,
-) -> Result<(String, Option<String>, Option<String>, Vec<RssArticle>)> {
+) -> Result<EveryInfraWechatTimeline> {
+    let base = api_base_url();
+    fetch_wechat_account_articles_raw_with_base(state, &base, account).await
+}
+
+fn upgrade_wechat_https(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else if t.starts_with("//") {
+        format!("https:{t}")
+    } else {
+        t.to_string()
+    }
+}
+
+pub(crate) async fn fetch_wechat_account_articles_raw_with_base(
+    state: &SipState,
+    base: &str,
+    account: &str,
+) -> Result<EveryInfraWechatTimeline> {
     let clean = account.trim();
-    let val = call_social(state, "wechat_oa", "account_articles", json!({ "account": clean })).await?;
-    Ok(build_timeline(
+    if clean.is_empty() {
+        return Err(anyhow!("缺少可用于 EveryInfra 查询的公众号标识"));
+    }
+    let val = call_social_with_base(
         state,
-        "wechat",
-        feed_id,
-        clean,
-        clean,
-        None,
-        &val,
-    ))
+        base,
+        "wechat_oa",
+        "account_articles",
+        json!({ "account": clean }),
+    )
+    .await?;
+    let rows = extract_rows(&val);
+    let mut timeline = EveryInfraWechatTimeline::default();
+    for row in rows {
+        if timeline.account_name.is_none() {
+            timeline.account_name = str_field(row, &["account_name", "author_name", "author"])
+                .map(ToString::to_string);
+        }
+        if timeline.account_ghid.is_none() {
+            timeline.account_ghid = str_field(row, &["account_ghid", "ghid"])
+                .map(ToString::to_string);
+        }
+        if timeline.avatar_url.is_none() {
+            timeline.avatar_url = str_field(row, &["avatar_url", "author_avatar_url"])
+                .map(|u| proxy_if_needed(state, &upgrade_wechat_https(u)));
+        }
+        let Some(title) = str_field(row, &["title", "name"]) else {
+            continue;
+        };
+        let Some(link) = str_field(row, &["url", "article_url", "link"]) else {
+            continue;
+        };
+        let digest = str_field(row, &["summary", "digest", "excerpt", "description"])
+            .unwrap_or("")
+            .to_string();
+        let cover = str_field(
+            row,
+            &[
+                "cover_image_url",
+                "cover_image",
+                "cover_url",
+                "image_url",
+                "thumbnail_url",
+            ],
+        )
+        .map(|u| proxy_if_needed(state, &upgrade_wechat_https(u)));
+        let published_ts = parse_timestamp_ms(
+            row.get("posted_at")
+                .or_else(|| row.get("published_at"))
+                .or_else(|| row.get("created_at")),
+        );
+        timeline.articles.push(EveryInfraWechatArticle {
+            title: title.to_string(),
+            link: link.to_string(),
+            digest,
+            cover,
+            published_ts,
+        });
+    }
+    timeline.articles.sort_by(|a, b| b.published_ts.cmp(&a.published_ts));
+    Ok(timeline)
 }
 
 // ── Account & Publication Searchers ──────────────────────────────────────────
@@ -1404,7 +1521,17 @@ pub async fn search_wechat_accounts(
     query: &str,
     limit: usize,
 ) -> Result<Vec<WechatSearchAccount>> {
-    let val = call_social(state, "wechat_oa", "account_search", json!({ "keyword": query })).await?;
+    let base = api_base_url();
+    search_wechat_accounts_with_base(state, &base, query, limit).await
+}
+
+pub(crate) async fn search_wechat_accounts_with_base(
+    state: &SipState,
+    base: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<WechatSearchAccount>> {
+    let val = call_social_with_base(state, base, "wechat_oa", "account_search", json!({ "keyword": query })).await?;
     Ok(extract_rows(&val)
         .into_iter()
         .filter_map(|row| {
@@ -2215,6 +2342,68 @@ mod tests {
             .expect("should succeed on second attempt after abrupt drop");
             assert_eq!(accepted.load(Ordering::SeqCst), 2);
             assert_eq!(val["results"][0]["id"], "ok-after-retry");
+        });
+    }
+
+    #[test]
+    fn wechat_account_articles_raw_parses_and_sorts() {
+        clear_cache_for_test();
+        let (state, _dir) = make_state("ei_mock_key_wx_raw");
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let captured_ref = Arc::clone(&captured);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (base, count) = spawn_mock_server(move |_method, path, body| {
+                if path == "/api/v1/social" {
+                    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    *captured_ref.lock() = Some(parsed);
+                    (
+                        200,
+                        json!({
+                            "results": [
+                                {
+                                    "title": "较早的文章",
+                                    "url": "https://mp.weixin.qq.com/s?__biz=MzA=&mid=100&idx=1&sn=old",
+                                    "summary": "旧文章摘要",
+                                    "account_name": "测试公众号",
+                                    "account_ghid": "gh_raw_test",
+                                    "avatar_url": "http://mmbiz.qpic.cn/avatar.jpg",
+                                    "cover_image_url": "http://mmbiz.qpic.cn/old.jpg",
+                                    "posted_at": "2026-12-01T08:00:00Z"
+                                },
+                                {
+                                    "title": "最新的文章",
+                                    "url": "https://mp.weixin.qq.com/s?__biz=MzA=&mid=101&idx=1&sn=new",
+                                    "digest": "新文章摘要",
+                                    "posted_at": "2026-12-05T08:00:00Z"
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (404, "{}".into())
+                }
+            })
+            .await;
+
+            let tl = fetch_wechat_account_articles_raw_with_base(&state, &base, "gh_raw_test")
+                .await
+                .expect("should parse raw wechat timeline");
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            let req = captured.lock().clone().unwrap();
+            assert_eq!(req["platform"], "wechat_oa");
+            assert_eq!(req["action"], "account_articles");
+            assert_eq!(req["params"]["account"], "gh_raw_test");
+            assert_eq!(tl.account_name.as_deref(), Some("测试公众号"));
+            assert_eq!(tl.account_ghid.as_deref(), Some("gh_raw_test"));
+            assert_eq!(tl.avatar_url.as_deref(), Some("https://mmbiz.qpic.cn/avatar.jpg"));
+            assert_eq!(tl.articles.len(), 2);
+            assert_eq!(tl.articles[0].title, "最新的文章");
+            assert_eq!(tl.articles[0].digest, "新文章摘要");
+            assert_eq!(tl.articles[1].title, "较早的文章");
+            assert_eq!(tl.articles[1].cover.as_deref(), Some("https://mmbiz.qpic.cn/old.jpg"));
+            assert!(tl.articles[0].published_ts > tl.articles[1].published_ts);
         });
     }
 

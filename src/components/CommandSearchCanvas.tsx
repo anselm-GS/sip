@@ -76,6 +76,7 @@ export interface CommandSearchCanvasProps {
   subscribingKey: () => string | null;
   linkSubscribing?: () => boolean;
   wechatDajialaConfigured?: () => boolean;
+  everyinfraConfigured?: () => boolean;
   selectedKey?: () => string | null;
   onNavItemsChange?: (items: CommandNavItem[]) => void;
   onOpenLocalHit: (hit: BrainSearchHit) => void;
@@ -580,14 +581,14 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
             </If>
 
             <If when={!props.libraryOnly()}>
-            {/* On-demand WeChat Official Account bar (capped top-5 via Dajiala; never auto-fires on keystroke) */}
-            <If when={Boolean(props.wechatDajialaConfigured?.()) && trimmedQ().length >= 2}>
+            {/* On-demand WeChat Official Account bar (EveryInfra primary / Dajiala fallback; never auto-fires on keystroke) */}
+            <If when={(Boolean(props.everyinfraConfigured?.()) || Boolean(props.wechatDajialaConfigured?.())) && trimmedQ().length >= 2}>
               <View class="flex-col gap-2.5 rounded-xl border border-border bg-card px-4 py-3">
                 <View class="flex-row items-center justify-between gap-3">
                   <View class="flex-row items-center gap-2 flex-1 min-w-0">
                     <Ico icon={MessageCircle} size={14} class="text-emerald-600 dark:text-emerald-400" />
                     <Text class="line-clamp-1 text-[12px] text-muted-foreground">
-                      {t("command.mpPaid")}
+                      {t(props.everyinfraConfigured?.() ? "command.mpSearch" : "command.mpPaid")}
                     </Text>
                   </View>
                   <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
@@ -596,7 +597,7 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
                       size="xs"
                       variant="primary"
                       icon={Search}
-                      label={() => t("command.mpPaidButton")}
+                      label={() => t(props.everyinfraConfigured?.() ? "command.mpSearchButton" : "command.mpPaidButton")}
                       loadingLabel={t("command.searching")}
                       loading={() => wechatSearching()}
                       onPress={() => {
@@ -613,7 +614,8 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
                             }
                           })
                           .catch((e) => {
-                            if (trimmedQ() === q) notify(t("command.mpFailure", { error: String(e) }), "error");
+                            const msg = (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/i, "");
+                            if (trimmedQ() === q) notify(t("command.mpFailure", { error: msg }), "error");
                           })
                           .finally(() => wechatSearching.set(false));
                       }}
@@ -623,8 +625,10 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
 
                 <If when={wechatResults().length > 0}>
                   <View class="flex-col gap-1.5 pt-1 border-t border-border">
-                    <Each of={wechatResults().slice(0, 5)} key={(a) => a.biz}>
-                      {(acc) => (
+                    <Each of={wechatResults().slice(0, 5)} key={(a) => a.biz || a.ghid || a.wxid || a.name}>
+                      {(acc) => {
+                        const rowKey = () => `acct:${acc().biz || acc().ghid || acc().wxid || acc().name}`;
+                        return (
                         <View class="flex-row items-center justify-between gap-2.5 py-1.5">
                           <View class="flex-row items-center gap-2.5 flex-1 min-w-0">
                             <If
@@ -666,9 +670,9 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
                             icon={Plus}
                             label={t("command.subscribe")}
                             loadingLabel={t("command.subscribing")}
-                            loading={() => wechatSubBusy() === `biz:${acc().biz}`}
+                            loading={() => wechatSubBusy() === rowKey()}
                             onPress={() => {
-                              const k = `biz:${acc().biz}`;
+                              const k = rowKey();
                               if (wechatSubBusy()) return;
                               wechatSubBusy.set(k);
                               void sipApi
@@ -683,12 +687,16 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
                                   personalFeeds.set(res.personalFeeds);
                                   notify(t("command.mpAdded", { name: res.feed.title, n: res.count }));
                                 })
-                                .catch((e) => notify(t("command.subscribeError", { error: String(e) }), "error"))
+                                .catch((e) => {
+                                  const msg = (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/i, "");
+                                  notify(t("command.subscribeError", { error: msg }), "error");
+                                })
                                 .finally(() => wechatSubBusy.set(null));
                             }}
                           />
                         </View>
-                      )}
+                        );
+                      }}
                     </Each>
                   </View>
                 </If>

@@ -1370,14 +1370,15 @@ pub async fn refresh_all_personal_feeds(state: &SipState) -> Result<(usize, usiz
         .filter(|f| f.feed_kind != "social")
         .collect();
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let has_dajiala = crate::wechat_mp::get_dajiala_credentials(state).is_some();
+    let has_paid_wechat_api = crate::everyinfra::is_configured(state)
+        || crate::wechat_mp::get_dajiala_credentials(state).is_some();
     let (wechat, web): (Vec<_>, Vec<_>) = feeds
         .into_iter()
         .partition(|f| crate::wechat_mp::is_wechat_mp_feed_url(&f.url));
-    // Protect paid Dajiala balance during bulk "refresh all": skip wechat-mp:// feeds refreshed < 4h ago
+    // Protect paid EveryInfra / Dajiala balance during bulk "refresh all": skip wechat-mp:// feeds refreshed < 4h ago
     let wechat: Vec<String> = wechat
         .into_iter()
-        .filter(|f| !has_dajiala || now_ms.saturating_sub(f.updated_at) >= 4 * 3600 * 1000)
+        .filter(|f| !has_paid_wechat_api || now_ms.saturating_sub(f.updated_at) >= 4 * 3600 * 1000)
         .map(|f| f.id)
         .collect();
     let lanes = Mutex::new(refresh_lanes(web.into_iter().map(|f| (f.id, f.url))));

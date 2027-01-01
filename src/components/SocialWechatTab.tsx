@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on nsh primitives (effect, signal, Text, View), nsh/base (Input), sipApi, appStore (sipSettings), SocialConfigStatus, SipButton, and Icons
- * [OUTPUT]: 保留极致了数据 API 和自定义桥接设置；已移除桌面端微信公众平台扫码登录。
+ * [OUTPUT]: 展示 EveryInfra 公众号状态（优先）、极致了数据 API（兼容）和自定义桥接设置；已移除桌面端微信公众平台扫码登录。
  * [POS]: Rendered inside SettingsSocialPanel when activeTab === "wechat"
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -24,6 +24,7 @@ export function SocialWechatTab(props: {
   testingPlatform: () => string;
   testResults: () => Record<string, { ok: boolean; text: string }>;
   onRunDajialaTest: () => void;
+  onOpenEveryInfra?: () => void;
   onSavePatch: (
     patch: Parameters<typeof sipApi.saveSocialConfig>[0],
     label: string,
@@ -43,12 +44,56 @@ export function SocialWechatTab(props: {
     }
   });
 
+  const everyinfraConfigured = () => Boolean(props.cfg()?.everyinfraConfigured);
   const dajialaConfigured = () => Boolean(props.cfg()?.wechatDajialaConfigured);
   const dajialaTestRes = () => props.testResults().wechat_dajiala ?? null;
 
   return (
     <View class="flex-col gap-4">
-      {/* Track 3: Dajiala Reliable API Fallback Card */}
+      {/* Track 1: EveryInfra Primary Card */}
+      <View class="flex-col gap-3 rounded-xl border border-border bg-card p-4">
+        <View class="flex-row items-center justify-between gap-2 flex-wrap">
+          <View class="flex-row items-center gap-2">
+            <Text class="text-[14px] font-semibold text-foreground">
+              EveryInfra 公众号 API
+            </Text>
+            <View
+              testID="wechat-everyinfra-status-badge"
+              class={
+                everyinfraConfigured()
+                  ? "rounded-full bg-emerald-500/12 px-2 py-0.5"
+                  : "rounded-full bg-muted px-2 py-0.5"
+              }
+            >
+              <Text
+                class={
+                  everyinfraConfigured()
+                    ? "text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+                    : "text-[11px] text-muted-foreground"
+                }
+              >
+                {everyinfraConfigured() ? "已启用（优先）" : "未配置"}
+              </Text>
+            </View>
+          </View>
+          <If when={Boolean(props.onOpenEveryInfra)}>
+            <SipButton
+              testID="wechat-open-everyinfra-btn"
+              size="xs"
+              variant={everyinfraConfigured() ? "secondary" : "primary"}
+              label={everyinfraConfigured() ? "管理 EveryInfra" : "前往配置 EveryInfra"}
+              onPress={() => props.onOpenEveryInfra?.()}
+            />
+          </If>
+        </View>
+        <Text class="text-[12px] leading-[1.6] text-muted-foreground">
+          {everyinfraConfigured()
+            ? "公众号全网搜索、文章检索与订阅追更当前优先使用 EveryInfra（批量刷新间隔 4 小时）。"
+            : "配置 EveryInfra 后可搜索全网公众号并订阅追更，也支持下方极致了 API 或自建桥接。"}
+        </Text>
+      </View>
+
+      {/* Track 2: Dajiala Reliable API Fallback Card */}
       <View class="flex-col gap-3 rounded-xl border border-border bg-card p-4">
         <View class="flex-row items-center gap-2">
           <Text class="text-[14px] font-semibold text-foreground">

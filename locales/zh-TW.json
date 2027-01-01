@@ -1428,6 +1428,8 @@
     "verified": "認證",
     "mirror": "轉載／粉絲",
     "featuredGroup": "喬木精選 · %{name}",
+    "mpSearch": "公眾號 · 搜尋全網前 5 筆候選",
+    "mpSearchButton": "搜尋公眾號",
     "mpPaid": "公眾號 · 查詢前 5 筆結果（≤¥1）",
     "mpPaidButton": "搜尋（≤¥1）",
     "mpEmpty": "找不到符合「%{q}」的公眾號",

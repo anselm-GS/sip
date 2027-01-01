@@ -1,10 +1,10 @@
 /**
- * [INPUT]: depends on nsh primitives (computed, Image, signal, Text, View), nsh/base (Input), sipApi, appStore (notify, personalFeeds, selectChannel, openSettings), DiscoveryItem, WechatSearchAccount, SipButton, and Icons
- * [OUTPUT]: exports WechatCatalogPanel for Discover › 微信公众号 tab (instant local filter over 375+ free BestBlogs & curated feeds, plus on-demand Dajiala one-step subscribe / search only when configured)
+ * [INPUT]: depends on nsh primitives (computed, Image, openUrl, signal, Text, View), nsh/base (Input), sipApi, appStore (notify, personalFeeds, selectChannel, openSettings), DiscoveryItem, WechatSearchAccount, SipButton, and Icons
+ * [OUTPUT]: exports WechatCatalogPanel for Discover › 微信公众号 tab (instant local filter over free BestBlogs & curated feeds, on-demand EveryInfra-primary / Dajiala-fallback search and subscribe, and EveryInfra registration prompt only on zero local matches when unconfigured)
  * [POS]: Mounted inside DiscoverView when activeTab === "wechat"
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { computed, Image, signal, Text, View } from "nsh";
+import { computed, Image, openUrl, signal, Text, View } from "nsh";
 import { sipApi } from "../api/client";
 import {
   notify,
@@ -15,15 +15,23 @@ import {
 } from "../store/appStore";
 import type { DiscoveryItem, WechatSearchAccount, WechatSearchArticle } from "../types";
 import { chunkRows, DiscoverFilterInput } from "./DiscoverPrimitives";
-import { Check, MessageCircle, Plus, Search } from "./Icons";
+import { Check, ExternalLink, MessageCircle, Plus, Search } from "./Icons";
 import { SipButton } from "./SipButton";
+
+const EVERYINFRA_CONSOLE_URL = "https://everyinfra.com/app";
+
+function accountKey(a: WechatSearchAccount): string {
+  return a.biz || a.ghid || a.wxid || a.name;
+}
 
 export function WechatCatalogPanel(props: {
   items: () => DiscoveryItem[];
   dajialaConfigured: () => boolean;
+  everyinfraConfigured?: () => boolean;
   renderFreeCard: (item: DiscoveryItem) => any;
 }) {
-  const canSearchAccounts = () => props.dajialaConfigured();
+  const usingEveryInfra = () => Boolean(props.everyinfraConfigured?.());
+  const hasWechatApi = () => usingEveryInfra() || props.dajialaConfigured();
   const mode = signal<"accounts" | "articles">("accounts");
   const localQuery = signal("");
   const visibleLimit = signal(40);
@@ -51,12 +59,26 @@ export function WechatCatalogPanel(props: {
 
   const shownLocal = computed(() => filteredLocal().slice(0, visibleLimit()));
 
-  function isBizSubscribed(biz: string, name: string): boolean {
-    const targetUrl = `wechat-mp://${biz}`.toLowerCase();
-    const normName = name.trim().toLowerCase();
+  function isAccountSubscribed(a: WechatSearchAccount): boolean {
+    const targetUrl = a.biz ? `wechat-mp://${a.biz}`.toLowerCase() : "";
+    const targetGhid = a.ghid ? a.ghid.trim().toLowerCase() : "";
+    const normName = a.name.trim().toLowerCase();
     return personalFeeds().some(
       (f) =>
-        f.url.toLowerCase() === targetUrl ||
+        (targetUrl !== "" && f.url.toLowerCase() === targetUrl) ||
+        (targetGhid !== "" && f.platform === "wechat" && (f.handle ?? "").trim().toLowerCase() === targetGhid) ||
+        (f.platform === "wechat" && f.title.trim().toLowerCase() === normName),
+    );
+  }
+
+  function findSubscribedFeed(a: WechatSearchAccount) {
+    const targetUrl = a.biz ? `wechat-mp://${a.biz}`.toLowerCase() : "";
+    const targetGhid = a.ghid ? a.ghid.trim().toLowerCase() : "";
+    const normName = a.name.trim().toLowerCase();
+    return personalFeeds().find(
+      (f) =>
+        (targetUrl !== "" && f.url.toLowerCase() === targetUrl) ||
+        (targetGhid !== "" && f.platform === "wechat" && (f.handle ?? "").trim().toLowerCase() === targetGhid) ||
         (f.platform === "wechat" && f.title.trim().toLowerCase() === normName),
     );
   }
@@ -81,7 +103,8 @@ export function WechatCatalogPanel(props: {
       personalFeeds.set(res.personalFeeds);
       notify(`已订阅公众号：${res.feed.title}（拉取 ${res.count} 篇）`);
     } catch (e) {
-      notify(`订阅失败：${String(e)}`, "error");
+      const msg = (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/i, "");
+      notify(`订阅失败：${msg}`, "error");
     } finally {
       busySubKey.set(null);
     }
@@ -93,15 +116,18 @@ export function WechatCatalogPanel(props: {
     searchingRemote.set(true);
     try {
       const res = await sipApi.searchWechatAccounts(q, 5);
-      remoteResults.set(res.accounts);
       remoteSearchedFor.set(q);
+      remoteResults.set(res.accounts);
       if (res.accounts.length === 0) {
         notify(`未在全网找到与「${q}」匹配的公众号`, "error");
+      } else if (!res.cached && res.source === "everyinfra") {
+        notify(`找到 ${res.accounts.length} 个候选公众号`);
       } else if (!res.cached && typeof res.remainMoney === "number") {
         notify(`找到 ${res.accounts.length} 个候选公众号（极致了余额 ¥${res.remainMoney.toFixed(2)}）`);
       }
     } catch (e) {
-      notify(`全网搜索失败：${String(e)}`, "error");
+      const msg = (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/i, "");
+      notify(`全网搜索失败：${msg}`, "error");
     } finally {
       searchingRemote.set(false);
     }
@@ -113,15 +139,18 @@ export function WechatCatalogPanel(props: {
     searchingArticles.set(true);
     try {
       const res = await sipApi.searchWechatArticles(q);
-      articleResults.set(res.articles);
       articleSearchedFor.set(q);
+      articleResults.set(res.articles);
       if (res.articles.length === 0) {
         notify(`近 30 天未检索到与「${q}」相关的微信文章`, "error");
       } else if (!res.cached && typeof res.remainMoney === "number") {
         notify(`找到 ${res.articles.length} 篇微信文章（极致了余额 ¥${res.remainMoney.toFixed(2)}）`);
+      } else if (!res.cached) {
+        notify(`找到 ${res.articles.length} 篇微信文章`);
       }
     } catch (e) {
-      notify(`全网文章搜索失败：${String(e)}`, "error");
+      const msg = (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/i, "");
+      notify(`全网文章搜索失败：${msg}`, "error");
     } finally {
       searchingArticles.set(false);
     }
@@ -132,7 +161,7 @@ export function WechatCatalogPanel(props: {
       {/* Compact Unified Toolbar (Mode Switch + Bordered Filter Input + On-Demand Actions) */}
       <View class="flex-col gap-2">
         <View class="flex-row flex-wrap items-center gap-2">
-          <If when={props.dajialaConfigured()}>
+          <If when={hasWechatApi()}>
             <View class="flex-row items-center rounded-xl bg-muted p-0.5" style={{ flexShrink: 0 }}>
               <View
                 onPress={() => mode.set("accounts")}
@@ -185,38 +214,40 @@ export function WechatCatalogPanel(props: {
               visibleLimit.set(40);
             }}
             onSubmit={() => {
-              if (props.dajialaConfigured() && mode() === "articles" && trimmed().length >= 2) {
+              if (hasWechatApi() && mode() === "articles" && trimmed().length >= 2) {
                 void handleArticleSearch();
-              } else if (canSearchAccounts() && mode() === "accounts" && trimmed().length >= 2) {
+              } else if (hasWechatApi() && mode() === "accounts" && trimmed().length >= 2) {
                 void handleRemoteSearch();
               }
             }}
             placeholder={() =>
-              mode() === "articles" && props.dajialaConfigured()
+              mode() === "articles" && hasWechatApi()
                 ? "输入关键词回车搜微信文章…"
-                : `筛选 ${props.items().length} 个精选公众号，或搜候选…`
+                : hasWechatApi()
+                  ? `筛选 ${props.items().length} 个精选公众号，或搜全网…`
+                  : `筛选 ${props.items().length} 个免费精选公众号…`
             }
           />
 
-          <If when={canSearchAccounts() && mode() === "accounts" && trimmed().length >= 2}>
+          <If when={hasWechatApi() && mode() === "accounts" && trimmed().length >= 2}>
             <SipButton
               testID="discover-wechat-remote-search-btn"
               size="sm"
               variant="primary"
               icon={Search}
-              label="搜前 5 个候选（≤¥1）"
+              label={usingEveryInfra() ? "搜全网公众号" : "搜前 5 个候选（≤¥1）"}
               loadingLabel="搜索中…"
               loading={() => searchingRemote()}
               onPress={() => void handleRemoteSearch()}
             />
           </If>
-          <If when={props.dajialaConfigured() && mode() === "articles" && trimmed().length >= 2}>
+          <If when={hasWechatApi() && mode() === "articles" && trimmed().length >= 2}>
             <SipButton
               testID="discover-wechat-article-search-btn"
               size="sm"
               variant="primary"
               icon={Search}
-              label="搜索文章（约¥0.02/条）"
+              label={usingEveryInfra() ? "搜全网文章" : "搜索文章（约¥0.02/条）"}
               loadingLabel="搜索中…"
               loading={() => searchingArticles()}
               onPress={() => void handleArticleSearch()}
@@ -225,11 +256,13 @@ export function WechatCatalogPanel(props: {
         </View>
 
         <Text class="text-[11.5px] text-muted-foreground px-0.5">
-          {mode() === "articles" && props.dajialaConfigured()
+          {mode() === "articles" && hasWechatApi()
             ? "按需搜索全网微信文章（10 分钟缓存），点开即读。"
-            : props.dajialaConfigured()
-              ? `收录 ${props.items().length} 个精选公众号；「搜前 5 个候选」最多 ¥1。`
-              : `收录 ${props.items().length} 个免费精选公众号，免登录试读与订阅。`}
+            : usingEveryInfra()
+              ? `收录 ${props.items().length} 个精选公众号；未收录时可按需搜全网公众号并订阅追更。`
+              : props.dajialaConfigured()
+                ? `收录 ${props.items().length} 个精选公众号；「搜前 5 个候选」最多 ¥1。`
+                : `收录 ${props.items().length} 个免费精选公众号，免登录试读与订阅。`}
         </Text>
       </View>
 
@@ -309,10 +342,10 @@ export function WechatCatalogPanel(props: {
             />
           </View>
           <View class="flex-col gap-2">
-            <Each of={remoteResults()} key={(a) => a.biz}>
+            <Each of={remoteResults()} key={(a) => accountKey(a)}>
               {(acc) => {
-                const subbed = () => isBizSubscribed(acc().biz, acc().name);
-                const key = () => `biz:${acc().biz}`;
+                const subbed = () => isAccountSubscribed(acc());
+                const key = () => `acct:${accountKey(acc())}`;
                 return (
                   <View class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5">
                     <View class="flex-row items-center gap-3 flex-1 min-w-0">
@@ -389,11 +422,7 @@ export function WechatCatalogPanel(props: {
                         icon={Check}
                         label="已订阅"
                         onPress={() => {
-                          const found = personalFeeds().find(
-                            (f) =>
-                              f.url.toLowerCase() === `wechat-mp://${acc().biz}`.toLowerCase() ||
-                              f.title.trim().toLowerCase() === acc().name.trim().toLowerCase(),
-                          );
+                          const found = findSubscribedFeed(acc());
                           if (found) {
                             void selectChannel({
                               mode: "personal",
@@ -421,17 +450,30 @@ export function WechatCatalogPanel(props: {
               {`免费精选库中暂未收录「${trimmed()}」`}
             </Text>
             <Text class="text-[12px] text-muted-foreground text-center">
-              {props.dajialaConfigured()
-                ? "可点上方搜前 5 候选（≤¥1），或粘贴该公众号文章链接。"
-                : "可粘贴文章链接订阅，或在设置中配置极致了 API 搜索全网公众号。"}
+              {hasWechatApi()
+                ? usingEveryInfra()
+                  ? "可点上方搜索全网公众号，或粘贴该公众号文章链接订阅。"
+                  : "可点上方搜前 5 候选（≤¥1），或粘贴该公众号文章链接。"
+                : "可粘贴公众号文章链接订阅，或配置 EveryInfra API 搜索并订阅全网公众号。"}
             </Text>
-            <If when={!canSearchAccounts()}>
-              <SipButton
-                size="xs"
-                variant="secondary"
-                label="前往公众号设置"
-                onPress={() => openSettingsPage("social", "wechat")}
-              />
+            <If when={!hasWechatApi() && trimmed().length > 0}>
+              <View class="flex-row flex-wrap items-center justify-center gap-2">
+                <SipButton
+                  testID="wechat-empty-open-everyinfra-settings"
+                  size="xs"
+                  variant="primary"
+                  label="配置 EveryInfra"
+                  onPress={() => openSettingsPage("social", "everyinfra")}
+                />
+                <SipButton
+                  testID="wechat-empty-register-everyinfra"
+                  size="xs"
+                  variant="secondary"
+                  icon={ExternalLink}
+                  label="注册 EveryInfra"
+                  onPress={() => openUrl(EVERYINFRA_CONSOLE_URL)}
+                />
+              </View>
             </If>
           </View>
         }

@@ -1428,6 +1428,8 @@
     "verified": "認証済み",
     "mirror": "転載・ファン",
     "featuredGroup": "おすすめ · %{name}",
+    "mpSearch": "公式アカウント · 上位 5 件を検索",
+    "mpSearchButton": "検索",
     "mpPaid": "公式アカウント · 上位 5 件を検索（1 元以下）",
     "mpPaidButton": "検索（1 元以下）",
     "mpEmpty": "「%{q}」に該当する公式アカウントはありません",

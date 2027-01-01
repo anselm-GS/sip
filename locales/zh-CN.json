@@ -1428,6 +1428,8 @@
     "verified": "认证",
     "mirror": "搬运/粉丝",
     "featuredGroup": "乔木精选 · %{name}",
+    "mpSearch": "公众号 · 搜索全网前 5 个候选",
+    "mpSearchButton": "搜索公众号",
     "mpPaid": "公众号 · 查找前 5 个结果（≤¥1）",
     "mpPaidButton": "搜索（≤¥1）",
     "mpEmpty": "未找到与「%{q}」匹配的公众号",

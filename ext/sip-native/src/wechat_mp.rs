@@ -1,7 +1,7 @@
 /**
  * [INPUT]: depends on state::SipState, rss_api::{fetch_feed_text, parse_feed_xml, sha256_short}, rss_db::{PersonalFeed, RssArticle}, social::DESKTOP_UA, base64, chrono, once_cell, regex, serde_json, tokio
- * [OUTPUT]: 提供精选公众号库、极致了/EveryInfra API 与自建桥接订阅，保留单篇公众号链接解析与规范化；已移除桌面端微信公众平台扫码登录与直连抓取。
- * [POS]: WeChat Official Account subscription engine in ext/sip-native (BestBlogs free catalog, Dajiala/EveryInfra API, custom bridge URL, and single-article URL canonicalization)
+ * [OUTPUT]: 提供精选公众号库、EveryInfra（优先）/ 极致了（兼容）API 与自建桥接订阅，保留单篇公众号链接解析与规范化；已移除桌面端微信公众平台扫码登录与直连抓取。
+ * [POS]: WeChat Official Account subscription engine in ext/sip-native (BestBlogs free catalog, EveryInfra primary + Dajiala fallback API, custom bridge URL, and single-article URL canonicalization)
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::rss_api::{fetch_feed_text, parse_feed_xml, sha256_short};
@@ -656,6 +656,140 @@ pub fn parse_dajiala_search_accounts(v: &Value) -> Vec<WechatSearchAccount> {
     out
 }
 
+fn wechat_search_provider_key(state: &SipState) -> &'static str {
+    if crate::everyinfra::is_configured(state) {
+        "ei"
+    } else if get_dajiala_credentials(state).is_some() {
+        "dj"
+    } else {
+        "none"
+    }
+}
+
+struct EveryInfraFetchedWechat {
+    articles: Vec<RssArticle>,
+    account_name: Option<String>,
+    account_ghid: Option<String>,
+    avatar_url: Option<String>,
+}
+
+async fn fetch_mp_articles_everyinfra(
+    state: &SipState,
+    feed_id: &str,
+    source_name: &str,
+    article_url: Option<&str>,
+    ghid: Option<&str>,
+) -> Result<EveryInfraFetchedWechat> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
+            candidates.push(trimmed.to_string());
+        }
+    };
+    if let Some(g) = ghid.map(str::trim).filter(|s| s.starts_with("gh_")) {
+        push_unique(g);
+    }
+    if let Some(u) = article_url
+        .map(str::trim)
+        .filter(|s| (s.starts_with("http://") || s.starts_with("https://")) && s.contains("mp.weixin.qq.com"))
+    {
+        push_unique(u);
+    }
+    let clean_name = source_name.trim();
+    if !clean_name.is_empty() {
+        push_unique(clean_name);
+    }
+    if candidates.is_empty() {
+        return Err(anyhow!("缺少可用于 EveryInfra 查询的公众号标识"));
+    }
+
+    let has_ghid = ghid.is_some_and(|s| s.trim().starts_with("gh_"));
+    let has_article_url = article_url.is_some_and(|s| {
+        let t = s.trim();
+        (t.starts_with("http://") || t.starts_with("https://")) && t.contains("mp.weixin.qq.com")
+    });
+
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut timeline_opt = None;
+    for cand in &candidates {
+        match crate::everyinfra::fetch_wechat_account_articles_raw(state, cand).await {
+            Ok(tl) if !tl.articles.is_empty() => {
+                timeline_opt = Some(tl);
+                break;
+            }
+            Ok(_) => {
+                last_err = Some(anyhow!("EveryInfra 未返回该公众号的文章列表"));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    // Ambiguous display name fallback: when only source_name was available and failed,
+    // resolve exact ghid via account_search once and retry account_articles.
+    if timeline_opt.is_none() && !has_ghid && !has_article_url && !clean_name.is_empty() {
+        if let Ok(accounts) = crate::everyinfra::search_wechat_accounts(state, clean_name, 5).await {
+            let norm = clean_name.to_lowercase();
+            if let Some(matched) = accounts
+                .into_iter()
+                .find(|a| a.name.trim().to_lowercase() == norm && a.ghid.trim().starts_with("gh_"))
+            {
+                match crate::everyinfra::fetch_wechat_account_articles_raw(state, matched.ghid.trim()).await {
+                    Ok(mut tl) if !tl.articles.is_empty() => {
+                        if tl.account_ghid.is_none() {
+                            tl.account_ghid = Some(matched.ghid.trim().to_string());
+                        }
+                        if tl.account_name.is_none() {
+                            tl.account_name = Some(matched.name);
+                        }
+                        if tl.avatar_url.is_none() {
+                            tl.avatar_url = matched.avatar;
+                        }
+                        timeline_opt = Some(tl);
+                    }
+                    Ok(_) => {
+                        last_err = Some(anyhow!("EveryInfra 未返回该公众号的文章列表"));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
+    let timeline = timeline_opt
+        .ok_or_else(|| last_err.unwrap_or_else(|| anyhow!("EveryInfra 未返回该公众号的文章列表")))?;
+    let effective_name = if !clean_name.is_empty() {
+        clean_name
+    } else {
+        timeline.account_name.as_deref().unwrap_or("微信公众号")
+    };
+    let raw_items: Vec<MpRawArticle> = timeline
+        .articles
+        .into_iter()
+        .map(|a| MpRawArticle {
+            title: a.title,
+            link: canonicalize_wechat_article_url(&a.link),
+            digest: a.digest,
+            cover: a.cover,
+            published_ts: a.published_ts,
+        })
+        .collect();
+    let articles = build_rss_articles_from_mp(feed_id, effective_name, raw_items);
+    if articles.is_empty() {
+        return Err(anyhow!("EveryInfra 未返回该公众号的文章列表"));
+    }
+    Ok(EveryInfraFetchedWechat {
+        articles,
+        account_name: timeline.account_name,
+        account_ghid: timeline.account_ghid,
+        avatar_url: timeline.avatar_url,
+    })
+}
+
 pub async fn search_wechat_accounts(
     state: &SipState,
     keyword: &str,
@@ -666,7 +800,8 @@ pub async fn search_wechat_accounts(
         return Ok((Vec::new(), true, None, String::new()));
     }
     let safe_limit = limit.clamp(1, 10);
-    let cache_key = format!("{}|{safe_limit}", kw.to_lowercase());
+    let provider_key = wechat_search_provider_key(state);
+    let cache_key = format!("{provider_key}|{}|{safe_limit}", kw.to_lowercase());
     {
         let cache = WECHAT_SEARCH_CACHE.lock();
         if let Some((ts, cached)) = cache.get(&cache_key) {
@@ -680,7 +815,23 @@ pub async fn search_wechat_accounts(
         }
     }
 
-    // Track 1: Dajiala wx_account/search capped to `size = safe_limit` (default 5 -> max ¥1.00 instead of ¥4.00)
+    // Track 1: EveryInfra primary (wechat_oa/account_search)
+    let mut ei_err: Option<anyhow::Error> = None;
+    if crate::everyinfra::is_configured(state) {
+        match crate::everyinfra::search_wechat_accounts(state, kw, safe_limit).await {
+            Ok(accounts) => {
+                let mut cache = WECHAT_SEARCH_CACHE.lock();
+                cache.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(SEARCH_CACHE_TTL_SECS));
+                cache.insert(cache_key, (Instant::now(), accounts.clone()));
+                return Ok((accounts, false, None, "everyinfra".to_string()));
+            }
+            Err(e) => {
+                ei_err = Some(e);
+            }
+        }
+    }
+
+    // Track 2: Dajiala fallback wx_account/search capped to `size = safe_limit`
     let mut dajiala_err: Option<anyhow::Error> = None;
     let accounts_from_dajiala = if let Some((key, verifycode)) = get_dajiala_credentials(state) {
         let res: Result<(Vec<WechatSearchAccount>, Option<f64>)> = async {
@@ -739,29 +890,14 @@ pub async fn search_wechat_accounts(
         return Ok((accounts, false, remain, "dajiala".to_string()));
     }
 
-    // Track 3: EveryInfra fallback (wechat_oa/account_search)
-    if crate::everyinfra::is_configured(state) {
-        match crate::everyinfra::search_wechat_accounts(state, kw, safe_limit).await {
-            Ok(accounts) => {
-                let mut cache = WECHAT_SEARCH_CACHE.lock();
-                cache.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(SEARCH_CACHE_TTL_SECS));
-                cache.insert(cache_key, (Instant::now(), accounts.clone()));
-                return Ok((accounts, false, None, "everyinfra".to_string()));
-            }
-            Err(e) => {
-                if let Some(prev) = dajiala_err {
-                    return Err(anyhow!("{prev}；EveryInfra：{e}"));
-                }
-                return Err(e);
-            }
-        }
-    }
-
-    if let Some(e) = dajiala_err {
-        return Err(e);
+    match (ei_err, dajiala_err) {
+        (Some(ee), Some(de)) => return Err(anyhow!("{ee}；极致了：{de}")),
+        (Some(ee), None) => return Err(ee),
+        (None, Some(de)) => return Err(de),
+        (None, None) => {}
     }
     Err(anyhow!(
-        "尚未配置极致了或 EveryInfra API Key，请前往「设置 › 社交平台」配置后再搜索"
+        "尚未配置 EveryInfra 或极致了 API Key，请前往「设置 › 社交平台 › EveryInfra」配置后再搜索"
     ))
 }
 
@@ -837,7 +973,8 @@ pub async fn search_wechat_articles(
     if kw.is_empty() {
         return Ok((Vec::new(), true, None));
     }
-    let cache_key = kw.to_lowercase();
+    let provider_key = wechat_search_provider_key(state);
+    let cache_key = format!("{provider_key}|{}", kw.to_lowercase());
     {
         let cache = WECHAT_ARTICLE_SEARCH_CACHE.lock();
         if let Some((ts, cached)) = cache.get(&cache_key) {
@@ -846,6 +983,24 @@ pub async fn search_wechat_articles(
             }
         }
     }
+
+    // Track 1: EveryInfra primary (wechat_oa/article_search)
+    let mut ei_err: Option<anyhow::Error> = None;
+    if crate::everyinfra::is_configured(state) {
+        match crate::everyinfra::search_wechat_articles(state, kw).await {
+            Ok(articles) => {
+                let mut cache = WECHAT_ARTICLE_SEARCH_CACHE.lock();
+                cache.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(SEARCH_CACHE_TTL_SECS));
+                cache.insert(cache_key, (Instant::now(), articles.clone()));
+                return Ok((articles, false, None));
+            }
+            Err(e) => {
+                ei_err = Some(e);
+            }
+        }
+    }
+
+    // Track 2: Dajiala fallback
     let mut dajiala_err: Option<anyhow::Error> = None;
     if let Some((key, verifycode)) = get_dajiala_credentials(state) {
         let res: Result<(Vec<WechatSearchArticle>, Option<f64>)> = async {
@@ -896,28 +1051,14 @@ pub async fn search_wechat_articles(
         }
     }
 
-    if crate::everyinfra::is_configured(state) {
-        match crate::everyinfra::search_wechat_articles(state, kw).await {
-            Ok(articles) => {
-                let mut cache = WECHAT_ARTICLE_SEARCH_CACHE.lock();
-                cache.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(SEARCH_CACHE_TTL_SECS));
-                cache.insert(cache_key, (Instant::now(), articles.clone()));
-                return Ok((articles, false, None));
-            }
-            Err(e) => {
-                if let Some(prev) = dajiala_err {
-                    return Err(anyhow!("{prev}；EveryInfra：{e}"));
-                }
-                return Err(e);
-            }
-        }
-    }
-
-    if let Some(e) = dajiala_err {
-        return Err(e);
+    match (ei_err, dajiala_err) {
+        (Some(ee), Some(de)) => return Err(anyhow!("{ee}；极致了：{de}")),
+        (Some(ee), None) => return Err(ee),
+        (None, Some(de)) => return Err(de),
+        (None, None) => {}
     }
     Err(anyhow!(
-        "尚未配置极致了或 EveryInfra API Key，请前往「设置 › 社交平台」配置后再搜索全网微信文章"
+        "尚未配置 EveryInfra 或极致了 API Key，请前往「设置 › 社交平台 › EveryInfra」配置后再搜索全网微信文章"
     ))
 }
 
@@ -1018,7 +1159,9 @@ async fn try_subscribe_bestblogs_free(
 }
 
 /// Direct one-step subscribe by exact WeChat Official Account name (or ghid/biz/avatar):
-/// Track 1: free BestBlogs 375-feed catalog (0 cost); Track 2: Dajiala post_history (~¥0.14).
+/// Track 1: free BestBlogs 375-feed catalog (0 cost);
+/// Track 2: EveryInfra wechat_oa/account_articles (primary);
+/// Track 3: Dajiala post_history (legacy fallback).
 pub async fn subscribe_wechat_by_name(
     state: &SipState,
     name: &str,
@@ -1055,34 +1198,77 @@ pub async fn subscribe_wechat_by_name(
     }
 
     let provisional_id = format!("feed:wechat-tmp:{}", sha256_short(clean_name));
+    let has_ei = crate::everyinfra::is_configured(state);
+    let has_dajiala = get_dajiala_credentials(state).is_some();
 
-    // Track 2: Dajiala post_history (~¥0.14) using ghid or nickname
-    if get_dajiala_credentials(state).is_none() {
+    if !has_ei && !has_dajiala {
         if let Some((matched_name, err)) = bestblogs_err {
             return Err(anyhow!("{}", format_bestblogs_fetch_error(&matched_name, &err)));
         }
         return Err(anyhow!(
-            "该公众号未收录在免费精选库中，请在「设置 › 社交平台 › 公众号」配置极致了 API Key，或使用自建桥接服务订阅"
+            "该公众号未收录在免费精选库中，请在「设置 › 社交平台 › EveryInfra」配置 API Key，或使用极致了 / 自建桥接服务订阅"
         ));
     }
-    let mut articles = match fetch_mp_articles_dajiala(state, &provisional_id, clean_name, None, ghid_hint).await {
-        Ok(list) => list,
-        Err(e) => {
+
+    let mut ei_err: Option<anyhow::Error> = None;
+    let mut ei_meta_ghid: Option<String> = None;
+    let mut ei_meta_avatar: Option<String> = None;
+    let mut articles_opt: Option<Vec<RssArticle>> = None;
+
+    // Track 2: EveryInfra primary
+    if has_ei {
+        match fetch_mp_articles_everyinfra(state, &provisional_id, clean_name, None, ghid_hint).await {
+            Ok(fetched) => {
+                ei_meta_ghid = fetched.account_ghid;
+                ei_meta_avatar = fetched.avatar_url;
+                articles_opt = Some(fetched.articles);
+            }
+            Err(e) => {
+                ei_err = Some(e);
+            }
+        }
+    }
+
+    // Track 3: Dajiala fallback
+    let mut dajiala_err: Option<anyhow::Error> = None;
+    if articles_opt.is_none() && has_dajiala {
+        match fetch_mp_articles_dajiala(state, &provisional_id, clean_name, None, ghid_hint).await {
+            Ok(list) => articles_opt = Some(list),
+            Err(e) => dajiala_err = Some(e),
+        }
+    }
+
+    let mut articles = match articles_opt {
+        Some(list) => list,
+        None => {
+            let api_err = match (ei_err, dajiala_err) {
+                (Some(ee), Some(de)) => format!("{ee}；极致了：{de}"),
+                (Some(ee), None) => ee.to_string(),
+                (None, Some(de)) => de.to_string(),
+                (None, None) => "未能获取公众号文章列表".to_string(),
+            };
             if let Some((matched_name, bb_err)) = bestblogs_err {
                 return Err(anyhow!(
-                    "{}；备选渠道也失败：{e}",
+                    "{}；备选渠道也失败：{api_err}",
                     format_bestblogs_fetch_error(&matched_name, &bb_err)
                 ));
             }
-            return Err(e);
+            return Err(anyhow!("{api_err}"));
         }
     };
+
+    let resolved_ghid = ghid_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| ei_meta_ghid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
 
     let resolved_biz = biz_hint
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| extract_biz_from_article_links(&articles))
+        .or_else(|| resolved_ghid.clone())
         .unwrap_or_else(|| sha256_short(clean_name));
 
     let canonical_url = format!("{WECHAT_FEED_URL_PREFIX}{resolved_biz}");
@@ -1106,14 +1292,11 @@ pub async fn subscribe_wechat_by_name(
         unread_count: count as i64,
         feed_kind: "rss".to_string(),
         platform: "wechat".to_string(),
-        handle: ghid_hint
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| resolved_biz.clone()),
+        handle: resolved_ghid.unwrap_or_else(|| resolved_biz.clone()),
         avatar_url: avatar_hint
             .map(upgrade_https)
-            .filter(|s| !s.is_empty()),
+            .filter(|s| !s.is_empty())
+            .or(ei_meta_avatar),
         created_at: now,
         article_count: count as i64,
         latest_published_ts: articles.iter().map(|a| a.published_ts).max().unwrap_or(0),
@@ -1250,22 +1433,95 @@ pub async fn subscribe_wechat_url(
             article_title: None,
         }
     } else {
-        let _permit = WECHAT_CIRCUIT.start_request().await?;
-        let html = fetch_feed_text(state, trimmed).await.map_err(|error| {
-            let msg = error.to_string();
-            if error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status)
-                == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
-                || msg.contains("（429）")
-                || msg.contains("HTTP 429")
-            {
-                WECHAT_CIRCUIT.block("微信公众平台触发频控（HTTP 429）".into())
-            } else {
-                anyhow!("无法读取微信公众号文章页，请检查链接或网络")
+        let direct_res: Result<WechatAccountMeta> = async {
+            let _permit = WECHAT_CIRCUIT.start_request().await?;
+            let html = fetch_feed_text(state, trimmed).await.map_err(|error| {
+                let msg = error.to_string();
+                if error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status)
+                    == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
+                    || msg.contains("（429）")
+                    || msg.contains("HTTP 429")
+                {
+                    WECHAT_CIRCUIT.block("微信公众平台触发频控（HTTP 429）".into())
+                } else {
+                    anyhow!("无法读取微信公众号文章页，请检查链接或网络")
+                }
+            })?;
+            extract_wechat_account_meta(&html, trimmed).ok_or_else(|| {
+                anyhow!("未能从该微信链接中解析出公众号 biz 标识，请确认链接为公开可访问的公众号文章")
+            })
+        }
+        .await;
+        match direct_res {
+            Ok(m) => m,
+            Err(direct_err) => {
+                if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                    && crate::everyinfra::is_configured(state)
+                {
+                    let provisional_id = format!("feed:wechat-tmp:{}", sha256_short(trimmed));
+                    let fetched = fetch_mp_articles_everyinfra(
+                        state,
+                        &provisional_id,
+                        custom_title.unwrap_or(""),
+                        Some(trimmed),
+                        None,
+                    )
+                    .await
+                    .map_err(|ei_err| anyhow!("{direct_err}；EveryInfra：{ei_err}"))?;
+                    let final_title = custom_title
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| {
+                            fetched
+                                .account_name
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or_else(|| "微信公众号".to_string());
+                    let resolved_ghid = fetched
+                        .account_ghid
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let resolved_biz = extract_biz_from_article_links(&fetched.articles)
+                        .or_else(|| resolved_ghid.clone())
+                        .unwrap_or_else(|| sha256_short(trimmed));
+                    let canonical_url = format!("{WECHAT_FEED_URL_PREFIX}{resolved_biz}");
+                    let feed_id = format!("feed:{}", sha256_short(&canonical_url.to_lowercase()));
+                    let mut articles = fetched.articles;
+                    for a in &mut articles {
+                        a.source_id = feed_id.clone();
+                        a.source_name = final_title.clone();
+                        a.link = canonicalize_wechat_article_url(&a.link);
+                        a.id = format!("art:{}", sha256_short(&format!("{feed_id}::{}", a.link)));
+                    }
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let count = articles.len();
+                    let feed = PersonalFeed {
+                        id: feed_id,
+                        title: final_title,
+                        url: canonical_url,
+                        group_name: group_name.unwrap_or("微信公众号").trim().to_string(),
+                        site_url: Some(trimmed.to_string()),
+                        updated_at: now,
+                        last_error: None,
+                        unread_count: count as i64,
+                        feed_kind: "rss".to_string(),
+                        platform: "wechat".to_string(),
+                        handle: resolved_ghid.unwrap_or_else(|| resolved_biz.clone()),
+                        avatar_url: fetched.avatar_url,
+                        created_at: now,
+                        article_count: count as i64,
+                        latest_published_ts: articles.iter().map(|a| a.published_ts).max().unwrap_or(0),
+                    };
+                    let mut db = state.rss_db.lock();
+                    db.upsert_personal_feed(&feed)?;
+                    db.upsert_articles(&articles)?;
+                    return Ok((feed, count));
+                }
+                return Err(direct_err);
             }
-        })?;
-        extract_wechat_account_meta(&html, trimmed).ok_or_else(|| {
-            anyhow!("未能从该微信链接中解析出公众号 biz 标识，请确认链接为公开可访问的公众号文章")
-        })?
+        }
     };
 
     // Track 1: Free BestBlogs catalog lookup by nickname (0 cost, no rss.t5t6.com / bridge probe)
@@ -1287,9 +1543,9 @@ pub async fn subscribe_wechat_url(
         BestBlogsSubscribeOutcome::NotInCatalog => {}
     }
 
+    let has_ei = crate::everyinfra::is_configured(state);
     let has_dajiala = get_dajiala_credentials(state).is_some();
 
-    // Track 2 / Track 3: Direct Dajiala when configured, otherwise native mp.weixin.qq.com
     let canonical_url = format!("{WECHAT_FEED_URL_PREFIX}{}", meta.biz);
     let feed_id = format!("feed:{}", sha256_short(&canonical_url.to_lowercase()));
     let final_title = custom_title
@@ -1303,23 +1559,83 @@ pub async fn subscribe_wechat_url(
         None
     };
 
-    if !has_dajiala {
+    if !has_ei && !has_dajiala {
         if let Some((matched_name, bb_err)) = bestblogs_err {
             return Err(anyhow!("{}", format_bestblogs_fetch_error(&matched_name, &bb_err)));
         }
         return Err(anyhow!(
-            "该公众号未收录在免费精选库中，桌面端已取消微信公众平台扫码登录；请在「设置 › 社交平台 › 公众号」配置极致了 API Key 或使用自建桥接服务"
+            "该公众号未收录在免费精选库中，请在「设置 › 社交平台 › EveryInfra」配置 API Key，或使用极致了 / 自建桥接服务订阅"
         ));
     }
 
-    let articles = fetch_mp_articles_dajiala(
-        state,
-        &feed_id,
-        &final_title,
-        article_url_opt,
-        meta.user_name.as_deref(),
-    )
-    .await?;
+    let mut ei_err: Option<anyhow::Error> = None;
+    let mut ei_meta_ghid: Option<String> = None;
+    let mut ei_meta_avatar: Option<String> = None;
+    let mut articles_opt: Option<Vec<RssArticle>> = None;
+
+    // Track 2: EveryInfra primary
+    if has_ei {
+        match fetch_mp_articles_everyinfra(
+            state,
+            &feed_id,
+            &final_title,
+            article_url_opt,
+            meta.user_name.as_deref(),
+        )
+        .await
+        {
+            Ok(fetched) => {
+                ei_meta_ghid = fetched.account_ghid;
+                ei_meta_avatar = fetched.avatar_url;
+                articles_opt = Some(fetched.articles);
+            }
+            Err(e) => {
+                ei_err = Some(e);
+            }
+        }
+    }
+
+    // Track 3: Dajiala fallback
+    let mut dajiala_err: Option<anyhow::Error> = None;
+    if articles_opt.is_none() && has_dajiala {
+        match fetch_mp_articles_dajiala(
+            state,
+            &feed_id,
+            &final_title,
+            article_url_opt,
+            meta.user_name.as_deref(),
+        )
+        .await
+        {
+            Ok(list) => articles_opt = Some(list),
+            Err(e) => dajiala_err = Some(e),
+        }
+    }
+
+    let articles = match articles_opt {
+        Some(list) => list,
+        None => {
+            let api_err = match (ei_err, dajiala_err) {
+                (Some(ee), Some(de)) => format!("{ee}；极致了：{de}"),
+                (Some(ee), None) => ee.to_string(),
+                (None, Some(de)) => de.to_string(),
+                (None, None) => "未能获取公众号文章列表".to_string(),
+            };
+            if let Some((matched_name, bb_err)) = bestblogs_err {
+                return Err(anyhow!(
+                    "{}；备选渠道也失败：{api_err}",
+                    format_bestblogs_fetch_error(&matched_name, &bb_err)
+                ));
+            }
+            return Err(anyhow!("{api_err}"));
+        }
+    };
+
+    let resolved_ghid = meta
+        .user_name
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| ei_meta_ghid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+
     let now = chrono::Utc::now().timestamp_millis();
     let count = articles.len();
     let feed = PersonalFeed {
@@ -1333,8 +1649,8 @@ pub async fn subscribe_wechat_url(
         unread_count: count as i64,
         feed_kind: "rss".to_string(),
         platform: "wechat".to_string(),
-        handle: meta.user_name.unwrap_or_else(|| meta.biz.clone()),
-        avatar_url: meta.avatar_url,
+        handle: resolved_ghid.unwrap_or_else(|| meta.biz.clone()),
+        avatar_url: meta.avatar_url.or(ei_meta_avatar),
         created_at: now,
         article_count: count as i64,
         latest_published_ts: articles.iter().map(|a| a.published_ts).max().unwrap_or(0),
@@ -1348,24 +1664,59 @@ pub async fn subscribe_wechat_url(
 pub async fn refresh_wechat_feed(state: &SipState, feed: &PersonalFeed) -> Result<(usize, usize)> {
     let _biz = parse_wechat_feed_biz(&feed.url)
         .ok_or_else(|| anyhow!("无效的微信直连订阅地址：{}", feed.url))?;
-    let fetched = if get_dajiala_credentials(state).is_some() {
-        let ghid_opt = if feed.handle.starts_with("gh_") {
-            Some(feed.handle.as_str())
-        } else {
-            None
-        };
-        fetch_mp_articles_dajiala(
-            state,
-            &feed.id,
-            &feed.title,
-            feed.site_url.as_deref(),
-            ghid_opt,
-        )
-        .await
+    let ghid_opt = if feed.handle.starts_with("gh_") {
+        Some(feed.handle.as_str())
     } else {
+        None
+    };
+    let has_ei = crate::everyinfra::is_configured(state);
+    let has_dajiala = get_dajiala_credentials(state).is_some();
+
+    let fetched = if !has_ei && !has_dajiala {
         Err(anyhow!(
-            "桌面端已取消微信公众平台扫码登录；请在「设置 › 社交平台 › 公众号」配置极致了 API Key 或使用自建桥接服务"
+            "请在「设置 › 社交平台 › EveryInfra」配置 API Key（或配置极致了 / 自建桥接服务）以追更公众号"
         ))
+    } else {
+        let mut ei_err: Option<anyhow::Error> = None;
+        let mut articles_opt: Option<Vec<RssArticle>> = None;
+        if has_ei {
+            match fetch_mp_articles_everyinfra(
+                state,
+                &feed.id,
+                &feed.title,
+                feed.site_url.as_deref(),
+                ghid_opt,
+            )
+            .await
+            {
+                Ok(res) => articles_opt = Some(res.articles),
+                Err(e) => ei_err = Some(e),
+            }
+        }
+        let mut dajiala_err: Option<anyhow::Error> = None;
+        if articles_opt.is_none() && has_dajiala {
+            match fetch_mp_articles_dajiala(
+                state,
+                &feed.id,
+                &feed.title,
+                feed.site_url.as_deref(),
+                ghid_opt,
+            )
+            .await
+            {
+                Ok(list) => articles_opt = Some(list),
+                Err(e) => dajiala_err = Some(e),
+            }
+        }
+        match articles_opt {
+            Some(list) => Ok(list),
+            None => match (ei_err, dajiala_err) {
+                (Some(ee), Some(de)) => Err(anyhow!("{ee}；极致了：{de}")),
+                (Some(ee), None) => Err(ee),
+                (None, Some(de)) => Err(de),
+                (None, None) => Err(anyhow!("未能获取公众号文章列表")),
+            },
+        }
     };
     match fetched {
         Ok(articles) => {

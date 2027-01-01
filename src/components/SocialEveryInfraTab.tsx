@@ -177,7 +177,7 @@ export function SocialEveryInfraTab(props: {
           <View class="rounded-lg bg-muted/60 px-3 py-2.5 gap-0.5">
             <Text class="text-[12.5px] font-medium text-foreground">新增订阅与免登录兜底</Text>
             <Text class="text-[12px] leading-[1.55] text-muted-foreground">
-              支持订阅 Telegram 频道（t.me/...）、Threads、Medium、Google News 主题（gnews:关键词）与小红书博主主页；X / Reddit / 微博 / 知乎 / 公众号 / 小红书在未登录或限流时自动兜底。
+              支持搜索并订阅全网微信公众号追更，以及 Telegram 频道（t.me/...）、Threads、Medium、Google News 主题（gnews:关键词）与小红书博主主页；X / Reddit / 微博 / 知乎 / 小红书在未登录或限流时自动兜底。
             </Text>
           </View>
         </View>

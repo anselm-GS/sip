@@ -2922,6 +2922,7 @@ export function DiscoverView(props: { register:(finder:DiscoverFinder|null)=>voi
                 <WechatCatalogPanel
                   items={() => wechatRss()}
                   dajialaConfigured={() => wechatDajialaConfigured()}
+                  everyinfraConfigured={eiConfigured}
                   renderFreeCard={(item) => <RssRowCard item={item} tone="wechat" />}
                 />
               </If>

@@ -393,7 +393,7 @@ export interface WechatSearchAccount {
   avatar?: string | null;
   weekArticles: number;
   fans: number;
-  source?: "mp" | "dajiala" | string;
+  source?: "everyinfra" | "dajiala" | string;
 }
 
 export interface WechatSearchArticle {

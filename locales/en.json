@@ -1428,6 +1428,8 @@
     "verified": "Verified",
     "mirror": "Reposts / fan",
     "featuredGroup": "Featured · %{name}",
+    "mpSearch": "Official accounts · Search top 5 results",
+    "mpSearchButton": "Search",
     "mpPaid": "Official accounts · Up to 5 results (≤ CN¥1)",
     "mpPaidButton": "Search (≤ CN¥1)",
     "mpEmpty": "No official accounts found for “%{q}”",

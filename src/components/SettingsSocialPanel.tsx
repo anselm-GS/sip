@@ -131,7 +131,7 @@ export function SettingsSocialPanel() {
       case "zhihu":
         return Boolean(c.zhihuCookieConfigured);
       case "wechat":
-        return Boolean(c.wechatDajialaConfigured || c.wechatBridgeBaseUrl);
+        return Boolean(c.everyinfraConfigured || c.wechatDajialaConfigured || c.wechatBridgeBaseUrl);
       case "pinterest":
         return pinterestSessionActive();
       case "reddit":
@@ -388,6 +388,7 @@ export function SettingsSocialPanel() {
           testingPlatform={() => testingPlatform()}
           testResults={() => testResults()}
           onRunDajialaTest={() => runTest("wechat_dajiala")}
+          onOpenEveryInfra={() => settingsSubTab.set("everyinfra")}
           onSavePatch={savePatch}
         />
       </If>

@@ -541,7 +541,7 @@ pub async fn query_single_platform(
                         }
                         Err(e) => {
                             if hits.is_empty() {
-                                notice = Some(format!("公众号全文搜索需配置「极致了」Key：{e}"));
+                                notice = Some(format!("公众号全文搜索需配置 EveryInfra API Key：{e}"));
                             }
                         }
                     }

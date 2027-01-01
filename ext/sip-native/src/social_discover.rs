@@ -1267,7 +1267,7 @@ async fn search_wechat_content(state: &SipState, query: &str) -> (Vec<SocialCont
         Err(e) => (
             Vec::new(),
             Some(format!(
-                "公众号全网文章检索需配置「极致了」API Key（设置 → 社交平台 → 公众号）：{e}"
+                "公众号全网文章检索需配置 EveryInfra API Key（设置 › 社交平台 › EveryInfra）：{e}"
             )),
         ),
     }
