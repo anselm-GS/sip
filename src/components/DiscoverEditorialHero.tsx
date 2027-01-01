@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 DiscoverArtwork 的主视觉与 TED 黑猫插画、resolveFontFamily("Noto Serif SC")、motion 令牌与 Icons。
- * [OUTPUT]: 导出 DiscoverEditorialHero，渲染探索发现页 2:1 非对称编辑主视觉（左 3 帧轮播精选 + 右暖橘 TED 黑猫入口卡）。
+ * [OUTPUT]: 导出 DiscoverEditorialHero，渲染探索发现页 2:1 非对称编辑主视觉（左 3 帧整卡可点轮播精选 + 独立分页浮层 + 右暖橘 TED 黑猫入口卡）。
  * [POS]: 探索发现首页顶部视觉锚点；宽度 < 790 时自动转为上下堆叠布局，保持零悬停抖动。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -95,117 +95,122 @@ export function DiscoverEditorialHero(props: {
     >
       {/* Left 2/3 spotlight carousel */}
       <View
-        class="relative overflow-hidden rounded-2xl justify-center"
+        class="relative"
         style={{
           height: leftHeight(),
           flexGrow: 2,
           flexBasis: stacked() ? undefined : 0,
-          backgroundColor: current().bg,
-          borderCurve: "continuous",
         }}
       >
-        {/* Cross-fading full-bleed backgrounds with left-edge protective Canvas scrim */}
-        {HERO_SLIDES.map((slide, idx) => {
-          const isActive = () => activeIndex() === idx;
-          return (
-            <View
-              class="absolute inset-0"
-              style={{
-                opacity: isActive() ? 1 : 0,
-                pointerEvents: "none",
-                transitionProperty: reduceMotion() ? "none" : "opacity",
-                transitionDuration: reduceMotion() ? 0 : 260,
-                transitionTimingFunction: SIP_EASE_SNAPPY,
-              }}
-            >
-              <Image
-                src={slide.image}
-                fadeDuration={0}
-                class="absolute inset-0"
-                style={{
-                  width: "100%",
-                  height: "100%",
-                  objectFit: "cover",
-                  objectPosition: "right",
-                }}
-              />
-              <Canvas
-                class="absolute inset-0"
-                style={{ width: "100%", height: "100%" }}
-                draw={(c, bounds) => {
-                  const g = c.createLinearGradient(0, 0, bounds.width, 0);
-                  g.addColorStop(0, `rgba(${slide.rgb},0.94)`);
-                  g.addColorStop(0.32, `rgba(${slide.rgb},0.82)`);
-                  g.addColorStop(0.58, `rgba(${slide.rgb},0.42)`);
-                  g.addColorStop(0.84, `rgba(${slide.rgb},0)`);
-                  g.addColorStop(1, `rgba(${slide.rgb},0)`);
-                  c.fillStyle = g;
-                  c.fillRect(0, 0, bounds.width, bounds.height);
-                }}
-              />
-            </View>
-          );
-        })}
-
-        {/* Foreground editorial copy + CTA */}
         <View
-          class="gap-1.5 items-start"
+          testID="discover-hero-spotlight"
+          role="button"
+          accessibilityLabel={current().title}
+          onPress={() => props.onOpenTab(current().key)}
+          activeStyle={sipPressStyle(false, 0.99)}
+          class="relative flex-1 overflow-hidden rounded-2xl justify-center hover:opacity-95"
           style={{
-            paddingLeft: narrow() ? 18 : 26,
-            paddingRight: 20,
-            width: narrow() ? "88%" : "64%",
+            backgroundColor: current().bg,
+            borderCurve: "continuous",
+            cursor: "pointer",
+            ...sipButtonTransition(),
           }}
         >
-          <View
-            role="button"
-            accessibilityLabel={current().title}
-            onPress={() => props.onOpenTab(current().key)}
-            style={{ cursor: "pointer" }}
-            class="gap-1.5 hover:opacity-90 active:opacity-75"
-          >
-            <Text
-              class="text-[11px] font-semibold tracking-wider"
-              style={{ color: current().accent }}
-            >
-              {current().kicker}
-            </Text>
-            <Text
-              class="font-bold text-white line-clamp-1"
-              style={{
-                fontFamily: serifFont,
-                fontSize: narrow() ? 21 : width() < 940 ? 23 : 26,
-              }}
-            >
-              {current().title}
-            </Text>
-            <Text
-              class="text-[12.5px] leading-[19px] line-clamp-2"
-              style={{ color: current().subtitleColor }}
-            >
-              {current().subtitle}
-            </Text>
-          </View>
+          {/* Cross-fading full-bleed backgrounds with left-edge protective Canvas scrim */}
+          {HERO_SLIDES.map((slide, idx) => {
+            const isActive = () => activeIndex() === idx;
+            return (
+              <View
+                class="absolute inset-0"
+                style={{
+                  opacity: isActive() ? 1 : 0,
+                  pointerEvents: "none",
+                  transitionProperty: reduceMotion() ? "none" : "opacity",
+                  transitionDuration: reduceMotion() ? 0 : 260,
+                  transitionTimingFunction: SIP_EASE_SNAPPY,
+                }}
+              >
+                <Image
+                  src={slide.image}
+                  fadeDuration={0}
+                  class="absolute inset-0"
+                  style={{
+                    width: "100%",
+                    height: "100%",
+                    objectFit: "cover",
+                    objectPosition: "right",
+                  }}
+                />
+                <Canvas
+                  class="absolute inset-0"
+                  style={{ width: "100%", height: "100%" }}
+                  draw={(c, bounds) => {
+                    const g = c.createLinearGradient(0, 0, bounds.width, 0);
+                    g.addColorStop(0, `rgba(${slide.rgb},0.94)`);
+                    g.addColorStop(0.32, `rgba(${slide.rgb},0.82)`);
+                    g.addColorStop(0.58, `rgba(${slide.rgb},0.42)`);
+                    g.addColorStop(0.84, `rgba(${slide.rgb},0)`);
+                    g.addColorStop(1, `rgba(${slide.rgb},0)`);
+                    c.fillStyle = g;
+                    c.fillRect(0, 0, bounds.width, bounds.height);
+                  }}
+                />
+              </View>
+            );
+          })}
 
+          {/* Foreground editorial copy + visual CTA pill */}
           <View
-            role="button"
-            testID={`discover-hero-cta-${current().key}`}
-            accessibilityLabel={current().cta}
-            onPress={() => props.onOpenTab(current().key)}
-            activeStyle={sipPressStyle(false, 0.97)}
-            style={{ cursor: "pointer", ...sipButtonTransition() }}
-            class="flex-row items-center gap-1.5 rounded-full bg-white px-4 py-2 mt-2 hover:opacity-90"
+            class="gap-1.5 items-start"
+            style={{
+              paddingLeft: narrow() ? 18 : 26,
+              paddingRight: 20,
+              width: narrow() ? "88%" : "64%",
+            }}
           >
-            <Text class="text-[12.5px] font-semibold text-black">
-              {current().cta}
-            </Text>
-            <Ico icon={ArrowUpRight} class="text-black" size={13} />
+            <View class="gap-1.5">
+              <Text
+                class="text-[11px] font-semibold tracking-wider"
+                style={{ color: current().accent }}
+              >
+                {current().kicker}
+              </Text>
+              <Text
+                class="font-bold text-white line-clamp-1"
+                style={{
+                  fontFamily: serifFont,
+                  fontSize: narrow() ? 21 : width() < 940 ? 23 : 26,
+                }}
+              >
+                {current().title}
+              </Text>
+              <Text
+                class="text-[12.5px] leading-[19px] line-clamp-2"
+                style={{ color: current().subtitleColor }}
+              >
+                {current().subtitle}
+              </Text>
+            </View>
+
+            <View
+              testID={`discover-hero-cta-${current().key}`}
+              class="flex-row items-center gap-1.5 rounded-full bg-white px-4 py-2 mt-2"
+            >
+              <Text class="text-[12.5px] font-semibold text-black">
+                {current().cta}
+              </Text>
+              <Ico icon={ArrowUpRight} class="text-black" size={13} />
+            </View>
           </View>
         </View>
 
-        {/* Bottom-right floating pagination pill (fixed dot total width => zero jitter) */}
+        {/* Bottom-right floating pagination pill (sibling so clicks never trigger card navigation) */}
         <View
+          testID="discover-hero-pagination"
+          onPress={() => {}}
+          focusable={false}
           class="absolute flex-row items-center gap-1 rounded-full bg-black/40 border border-white/15 px-1.5 py-1"
-          style={{ right: 14, bottom: 14 }}
+          style={{ right: 14, bottom: 14, pointerEvents: "auto" }}
         >
           <View
             testID="discover-hero-prev"
