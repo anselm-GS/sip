@@ -1,6 +1,6 @@
 /**
  * [INPUT]: bookStore (books, weReadSendBookId, weReadUploadAccount, reloadWeReadUploadAccount), sipApi, SipDialog, SipButton, Icons, nsh primitives
- * [OUTPUT]: exports WeReadSendModal — native WeRead web QR login (with OTP support and auto-resume after session expiry) plus streaming 3-stage Tencent COS book upload modal with non-overlapping timeout polling and 8-failure error recovery
+ * [OUTPUT]: exports WeReadSendModal — native WeRead web QR login (with OTP support and auto-resume after session expiry) plus streaming 3-stage Tencent COS book upload modal
  * [POS]: Modal dialog launched from Bookshelf context menu or WeReadSettings
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -21,7 +21,6 @@ import { SipButton } from "./SipButton";
 import { SipDialog } from "./SipDialog";
 
 const SUPPORTED_EXTS = new Set(["epub", "pdf", "mobi", "azw3", "txt"]);
-const MAX_CONSECUTIVE_POLL_FAILURES = 8;
 
 function formatBytes(n: number): string {
   if (!n) return "0 B";
@@ -45,7 +44,7 @@ export function WeReadSendModal() {
   const loginOnlyMode = computed(() => weReadSendBookId() === "__login__");
 
   let qrPollTimer: ReturnType<typeof setTimeout> | null = null;
-  let uploadPollTimer: ReturnType<typeof setTimeout> | null = null;
+  let uploadPollTimer: ReturnType<typeof setInterval> | null = null;
   let closedToken = 0;
 
   function clearTimers() {
@@ -54,7 +53,7 @@ export function WeReadSendModal() {
       qrPollTimer = null;
     }
     if (uploadPollTimer) {
-      clearTimeout(uploadPollTimer);
+      clearInterval(uploadPollTimer);
       uploadPollTimer = null;
     }
   }
@@ -170,13 +169,11 @@ export function WeReadSendModal() {
   async function beginUpload() {
     const bk = targetBook();
     if (!bk || isUploading()) return;
-    const token = closedToken;
     startingUpload.set(true);
     statusMsg.set(null);
     task.set(null);
     try {
       const started = await sipApi.wereadUploadSend(bk.id);
-      if (token !== closedToken || !weReadSendBookId()) return;
       task.set({
         taskId: started.taskId,
         bookId: bk.id,
@@ -189,7 +186,8 @@ export function WeReadSendModal() {
         alreadyExisted: false,
         cancelled: false,
       });
-      scheduleUploadPoll(started.taskId, token, 0);
+      if (uploadPollTimer) clearInterval(uploadPollTimer);
+      uploadPollTimer = setInterval(() => void pollUpload(started.taskId), 450);
     } catch (e) {
       const msg = String(e);
       statusTone.set("err");
@@ -202,30 +200,10 @@ export function WeReadSendModal() {
     }
   }
 
-  function scheduleUploadPoll(taskId: string, token: number, failures: number) {
-    if (uploadPollTimer) clearTimeout(uploadPollTimer);
-    uploadPollTimer = setTimeout(() => void pollUpload(taskId, token, failures), 450);
-  }
-
-  async function pollUpload(taskId: string, token: number, failures: number) {
-    if (token !== closedToken || !weReadSendBookId()) return;
+  async function pollUpload(taskId: string) {
     try {
       const res = await sipApi.wereadUploadProgress(taskId);
-      if (token !== closedToken || !weReadSendBookId()) return;
-      if (!res.found || !res.task) {
-        const nextFailures = failures + 1;
-        if (nextFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
-          clearTimers();
-          task.update((prev) =>
-            prev ? { ...prev, stage: "error", error: "上传任务状态丢失，请重试或关闭窗口。" } : null
-          );
-          statusTone.set("err");
-          statusMsg.set("无法获取上传进度（任务已丢失），请重试或关闭窗口。");
-          return;
-        }
-        scheduleUploadPoll(taskId, token, nextFailures);
-        return;
-      }
+      if (!res.found || !res.task) return;
       const t = res.task;
       task.set(t);
       if (t.stage === "done") {
@@ -247,22 +225,9 @@ export function WeReadSendModal() {
         clearTimers();
         statusTone.set("err");
         statusMsg.set(t.error || (t.stage === "cancelled" ? "已取消上传" : "上传失败"));
-      } else {
-        scheduleUploadPoll(taskId, token, 0);
       }
     } catch {
-      if (token !== closedToken || !weReadSendBookId()) return;
-      const nextFailures = failures + 1;
-      if (nextFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
-        clearTimers();
-        task.update((prev) =>
-          prev ? { ...prev, stage: "error", error: "连续多次无法获取上传进度，请重试或关闭窗口。" } : null
-        );
-        statusTone.set("err");
-        statusMsg.set("连续多次无法获取上传进度，请重试或关闭窗口。");
-        return;
-      }
-      scheduleUploadPoll(taskId, token, nextFailures);
+      // transient poll error
     }
   }
 

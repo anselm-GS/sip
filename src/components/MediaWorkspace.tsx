@@ -1,6 +1,6 @@
 /**
- * [INPUT]: videoPlayback 管理活跃视频停止与内嵌销毁。mediaReading 按单集选择音频或视频。mediaContextMenu 为播放页和右键菜单生成同一分 P 链接。MoreMenu 统一图标、文字与快捷键。SavedBookmark 仅在当前条目收到收藏回执后播放。sipWorkspaceMotion 统一专注与换栏过渡。AudioSubtitles 复用播放器时间和句子跳转。audioCues 提供配对双语字幕切块。mediaReading 决定可见标签和专注状态。MediaFocusBar 复用原播放器。 desktopPlatform 决定本机文件定位文案。appStore 按单集提交收藏并公开写入状态。workspaceLayout 提供播放列宽。listeningSession 控制精听与队列。StudyDialog 操作字幕和时间轴。subtitleAt 定位当前句。Popup 在根层显示菜单。SipTooltip 提供播放器与顶栏按钮自定义悬停提示。WalkView 提供漫步返回按钮。SIP_ACCENT 提供品牌橙。youtubePlayer 提供 YouTube 内嵌桥接与原生流容灾。globalAudio 注册双向互斥暂停并传递倍速交接。depends on nsh primitives (AudioPlayer, Video, WebView, Clipboard, openUrl), mediaSurface 与 PlaybackControls, appStore, bookStore (bookServer), Splitter, MediaCompanionPanel, MediaTranscriptBody, Icons, SipPixelFriend
- * [OUTPUT]: 拖动时预览校准后的字幕，使用配对双语边界切块并缓存引用杜绝逐帧重绘。暂停状态下拖动/快退/快进仅定位不强制起播，未就绪内嵌播放器缓存待跳转时间避免重载。守卫 YouTube 20s 缓冲看门狗与原生视频暂停回跳。正式稿到达后再自动翻译。换位不改变栏宽。专注时保留同一播放会话。 播放器和字幕栏共享最小宽度。右括号键切换字幕栏。分别反馈音频与原生视频播放失败。在暂停、切集与卸载时强制落盘未满 45 秒的收听/观看心跳，杜绝短时段精听漏记。单集更多菜单顶部支持双向标为已看/未看或已听完/未听。exports MediaWorkspace 视频点按、全屏、节目倍速与逐句跳转 with official YouTube embed-first playback (6s prewarm, 20s start/buffer watchdogs, chrome-free shield), 3-tier native stream failover with mid-play stall watchdog & pre-expiry renewal, in-video bilingual subtitle overlay, zero-reload native fullscreen, draggable split ratio, and collapsible companion panel
+ * [INPUT]: videoPlayback 管理活跃视频停止与内嵌销毁。mediaReading 按单集选择音频或视频。mediaContextMenu 为播放页和右键菜单生成同一分 P 链接。MoreMenu 统一图标、文字与快捷键。SavedBookmark 仅在当前条目收到收藏回执后播放。sipWorkspaceMotion 统一专注与换栏过渡。AudioSubtitles 复用播放器时间和句子跳转。mediaReading 决定可见标签和专注状态。MediaFocusBar 复用原播放器。 desktopPlatform 决定本机文件定位文案。appStore 按单集提交收藏并公开写入状态。workspaceLayout 提供播放列宽。listeningSession 控制精听与队列。StudyDialog 操作字幕和时间轴。subtitleAt 定位当前句。Popup 在根层显示菜单。SipTooltip 提供播放器与顶栏按钮自定义悬停提示。WalkView 提供漫步返回按钮。SIP_ACCENT 提供品牌橙。youtubePlayer 提供 YouTube 内嵌桥接与原生流容灾。depends on nsh primitives (AudioPlayer, Video, WebView, Clipboard, openUrl), mediaSurface 与 PlaybackControls, appStore, bookStore (bookServer), Splitter, MediaCompanionPanel, MediaTranscriptBody, Icons, SipPixelFriend
+ * [OUTPUT]: 拖动时预览校准后的字幕。正式稿到达后再自动翻译。换位不改变栏宽。专注时保留同一播放会话。 播放器和字幕栏共享最小宽度。右括号键切换字幕栏。分别反馈音频与原生视频播放失败。在暂停、切集与卸载时强制落盘未满 45 秒的收听/观看心跳，杜绝短时段精听漏记。单集更多菜单顶部支持双向标为已看/未看或已听完/未听。exports MediaWorkspace 视频点按、全屏、节目倍速与逐句跳转 with official YouTube embed-first playback (6s prewarm, 20s start/buffer watchdogs, chrome-free shield), 3-tier native stream failover with mid-play stall watchdog & pre-expiry renewal, in-video bilingual subtitle overlay, zero-reload native fullscreen, draggable split ratio, and collapsible companion panel
  * [POS]: SipShell 音视频工作区。主窗口和桌面字幕共用播放会话、跳转、静音与倍速。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -10,8 +10,7 @@ import { t } from "../utils/i18n";
 import { StudyDialog } from "./StudyDialog";
 import { LookupSentence, wordCardsEnabled, wordCardVisible, type WordSource } from "./WordCard";
 import { listeningSession } from "../store/listening";
-import { alignBarOpen,autoAlignState,effectiveOffset,formatOffset,timedLines,upNext,pane,editLine,playhead,findTick,finding,loopLine } from "../store/study";
-import { activeAudioCueAt, bilingualVideoCues } from "../utils/audioCues";
+import { alignBarOpen,autoAlignState,effectiveOffset,formatOffset,playbackTime,timedLines,upNext,pane,editLine,playhead,findTick,finding,loopLine } from "../store/study";
 import { polishEpisodeTranscript } from "../utils/cuePolish";
 import { needsSentencing } from "../utils/cueSentencing";
 import { sipWorkspaceMotion, sipButtonTransition, sipColorTransition, sipIconPressStyle, sipPressStyle } from "../utils/motion";
@@ -65,12 +64,10 @@ import {
 import {
   consumeEpisodeHandoff,
   globalAudioPlaying,
-  globalAudioRate,
   globalAudioTime,
   globalEpisode,
   handoffEpisodeToMiniPlayer,
   isGlobalEpisodeActive,
-  registerWorkspacePauseHandler,
   stopGlobalEpisode,
 } from "../store/globalAudio";
 import { clampAudioPlayerRate, MEDIA_RATES, normalizeRate, RateMenu, SeekBar, VolumeMenu } from "./PlaybackControls";
@@ -118,7 +115,8 @@ import {
 import { formatClock, formatDuration, formatRelativeTime, isEpisodeWatched } from "../utils/format";
 import { resolveWatchUrl as videoWatchUrl, showEpisodeMediaContextMenu } from "../utils/mediaContextMenu";
 import { normalizeSubColor } from "../utils/subtitleColors";
-import { isLiveGap, wrapCjkLines } from "../utils/subtitlePieces";
+import { isLiveGap, pieceAt, segmentProgress, wrapCjkLines } from "../utils/subtitlePieces";
+import { isCjk } from "../utils/subtitleText";
 import { SubtitleStyleEditor } from "./SubtitleStyleEditor";
 import { openBilibiliLogin } from "./BilibiliLoginDialog";
 import { openTedLogin } from "./TedLoginDialog";
@@ -392,24 +390,6 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
   let lastNativeRefreshAt = 0;
   let embedStarted = false;
   let embedFallbackAttempted = false;
-  let pendingEmbedSeekSec: number | null = null;
-  let embedBufferAt: number | null = null;
-  let lastEmbedProgressSec = 0;
-  type LiveSubSnapshot = {
-    isLive: boolean;
-    inGap: boolean;
-    orig: string;
-    zh: string | null;
-    zhLines: string[];
-    zhCompact: boolean;
-    segText: string;
-    fullZh: string | undefined;
-    start: number;
-    end: number;
-  };
-  let lastLiveSub: LiveSubSnapshot | null = null;
-  let lastLiveSubKey = "";
-  let heldSubtitle: LiveSubSnapshot | null = null;
   const volume=signal(1), muted=signal(false);
   const level=()=>muted()?0:volume();
   const dragTime=signal<number|null>(null);
@@ -442,10 +422,10 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
     if(video && videoMode()==="embed" && !embedReady() && action!=="toggle")return;
     switch(action){
       case "toggle":togglePlay();break;
-      case "back":jumpTo(currentTime()-15,{autoPlay:false});break;
-      case "forward":jumpTo(currentTime()+30,{autoPlay:false});break;
-      case "shortBack":jumpTo(currentTime()-5,{autoPlay:false});break;
-      case "shortForward":jumpTo(currentTime()+5,{autoPlay:false});break;
+      case "back":listening.jump(currentTime()-15);break;
+      case "forward":listening.jump(currentTime()+30);break;
+      case "shortBack":listening.jump(currentTime()-5);break;
+      case "shortForward":listening.jump(currentTime()+5);break;
       case "previous":case "next":{
         const lines=timed();
         const pos=currentTime();
@@ -596,48 +576,6 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
     releaseActiveVideo(mediaVideoSessionId);
   }
 
-  function pauseFromMiniPlayer() {
-    clearHandoffAutoPlayTimer();
-    listening.cancelResume();
-    if (untracked(() => paused())) return;
-    const ep = untracked(() => activeEpisodeDetail()?.episode);
-    if (ep?.videoId && untracked(() => videoMode()) === "embed") {
-      embedBufferAt = null;
-      videoBuffering.set(false);
-      paused.set(true);
-      releaseActiveVideo(mediaVideoSessionId);
-      if (untracked(() => embedReady())) {
-        sendEmbedCmd({ type: "pause" });
-      } else {
-        clearEmbedTimers();
-        teardownEmbedPlayer();
-        videoMode.set("native");
-      }
-      return;
-    }
-    playRequestId++;
-    clearAllMediaTimers();
-    resolvingStream.set(false);
-    audioBuffering.set(false);
-    videoBuffering.set(false);
-    paused.set(true);
-    if (audioPlayer) {
-      try {
-        audioPlayer.pause();
-      } catch {
-        // ignore
-      }
-    }
-    if (ep?.videoId) {
-      releaseActiveVideo(mediaVideoSessionId);
-    }
-    persistPosition(true);
-  }
-  registerWorkspacePauseHandler(pauseFromMiniPlayer);
-  cleanup(() => {
-    registerWorkspacePauseHandler(null);
-  });
-
   function registerActiveMediaVideo() {
     claimActiveVideo({
       id: mediaVideoSessionId,
@@ -660,12 +598,7 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
     nativeAuthRequired.set(false);
     embedReady.set(false);
     embedStarted=false;
-    pendingEmbedSeekSec=null;
-    embedBufferAt=null;
-    lastEmbedProgressSec=0;
-    const curStart = currentTime();
-    embedStartSec.set(Math.floor(curStart));
-    pendingEmbedSeekSec = curStart - Math.floor(curStart) >= 0.05 ? curStart : null;
+    embedStartSec.set(Math.floor(currentTime()));
     embedInitialRate.set(Math.min(2, untracked(() => rate())));
     videoBuffering.set(true);
     paused.set(false);
@@ -936,12 +869,6 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
       lastNativeRefreshAt = 0;
       embedStarted = false;
       embedFallbackAttempted = false;
-      pendingEmbedSeekSec = null;
-      embedBufferAt = null;
-      lastEmbedProgressSec = 0;
-      heldSubtitle = null;
-      lastLiveSub = null;
-      lastLiveSubKey = "";
       paused.set(true);
       resolvingStream.set(false);
       audioBuffering.set(false);
@@ -962,16 +889,9 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
         if (consumed) {
           handoffPos = consumed.seconds;
           handoffAutoPlay = consumed.autoPlay;
-          if (typeof consumed.rate === "number" && Number.isFinite(consumed.rate) && consumed.rate >= 0.5 && consumed.rate <= 3) {
-            rate.set(normalizeRate(consumed.rate));
-          }
         } else if (untracked(() => globalEpisode()?.id) === id) {
           handoffPos = untracked(() => globalAudioTime());
           handoffAutoPlay = untracked(() => globalAudioPlaying());
-          const gRate = untracked(() => globalAudioRate());
-          if (Number.isFinite(gRate) && gRate >= 0.5 && gRate <= 3) {
-            rate.set(normalizeRate(gRate));
-          }
           untracked(() => stopGlobalEpisode({ silent: true }));
         }
       }
@@ -990,7 +910,7 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
           handoffAutoPlayTimer = setTimeout(() => {
             handoffAutoPlayTimer = undefined;
             if (lastLoadedId === targetId && untracked(() => paused()) && !audioPlayer) {
-              if (isPlayableVideo && targetSec > 0) seekTo(targetSec, { autoPlay: true });
+              if (isPlayableVideo && targetSec > 0) seekTo(targetSec);
               else togglePlay();
             }
           }, 0);
@@ -1079,101 +999,47 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
   const locateSubtitle = computed(()=>subtitleAt(timed()));
   const activeSegmentIndex = computed(()=>locateSubtitle()(currentTime()));
 
-  function cacheLiveSub(key: string, next: LiveSubSnapshot): LiveSubSnapshot {
-    if (lastLiveSub && lastLiveSubKey === key) return lastLiveSub;
-    lastLiveSub = next;
-    lastLiveSubKey = key;
-    return next;
-  }
-
-  const liveSubtitle = computed((): LiveSubSnapshot | null => {
+  const liveSubtitle = computed(() => {
     const det = activeEpisodeDetail();
-    const epId = det?.episode.id ?? "";
     const segs = det?.transcript?.segments;
     const isTranscribing = Boolean(
       det && activeTasks().some((t) => t.id === `transcribe:${det.episode.id}` && !t.done)
     );
-    const fullscreen = mediaFullscreen();
     const drag = dragTime();
     const t = drag ?? currentTime();
     if (!det || !segs || segs.length === 0) {
-      if (!isTranscribing) {
-        lastLiveSub = null;
-        lastLiveSubKey = "";
-        return null;
-      }
-      return cacheLiveSub(`${epId}\0gap\0${fullscreen ? 1 : 0}`, {
-        isLive: false,
-        inGap: true,
-        orig: "",
-        zh: null,
-        zhLines: [],
-        zhCompact: false,
-        segText: "",
-        fullZh: undefined,
-        start: 0,
-        end: 0,
-      });
+      return isTranscribing
+        ? { isLive: false, inGap: true, orig: "", zh: null, zhLines: [] as string[], zhCompact: false, segText: "", fullZh: undefined as string | undefined, start: 0, end: 0 }
+        : null;
     }
     const timedSegs = timed();
     const idx = drag === null ? activeSegmentIndex() : locateSubtitle()(drag);
     if (idx < 0) {
-      const isLivePartial =
-        det.transcript!.source === "live" ||
-        (det.transcript as { model?: string } | undefined)?.model === "streaming";
-      if (isTranscribing && isLivePartial) {
-        const heard = timedSegs.reduce((m, s) => Math.max(m, s.end), 0);
-        if (isLiveGap(timedSegs, heard, t)) {
-          return cacheLiveSub(`${epId}\0gap\0${fullscreen ? 1 : 0}`, {
-            isLive: false,
-            inGap: true,
-            orig: "",
-            zh: null,
-            zhLines: [],
-            zhCompact: false,
-            segText: "",
-            fullZh: undefined,
-            start: 0,
-            end: 0,
-          });
-        }
+      const heard = timedSegs.reduce((m, s) => Math.max(m, s.end), 0);
+      if (isTranscribing && isLiveGap(timedSegs, heard, t)) {
+        return { isLive: false, inGap: true, orig: "", zh: null, zhLines: [] as string[], zhCompact: false, segText: "", fullZh: undefined as string | undefined, start: 0, end: 0 };
       }
-      if (t > 0) {
-        lastLiveSub = null;
-        lastLiveSubKey = "";
-        return null;
-      }
+      if (t > 0) return null;
     }
     const showIdx = idx >= 0 ? idx : 0;
     const seg = segs[showIdx];
-    if (!seg) {
-      lastLiveSub = null;
-      lastLiveSubKey = "";
-      return null;
-    }
-    // timedLines() calibrates both start/end and words — pass timedSeg directly (no double calibration).
+    if (!seg) return null;
     const timedSeg = timedSegs[showIdx] ?? seg;
+    const needsCal = Boolean(seg.words?.length && (det.study?.offset || det.study?.map?.pieces?.length));
+    const calWords = needsCal
+      ? seg.words!.map((w) => ({
+          ...w,
+          s: playbackTime(w.s, det.study),
+          e: playbackTime(w.e, det.study),
+        }))
+      : seg.words;
+    const prog = segmentProgress({ start: timedSeg.start, end: timedSeg.end, words: calWords }, t);
+    const origPiece = pieceAt(seg.text, isCjk(seg.text), prog);
     const rawZh = det.zh?.[showIdx] ?? null;
-    const cues = bilingualVideoCues(timedSeg, rawZh, !fullscreen);
-    const activeCue = activeAudioCueAt(cues, t);
-    const origPiece = activeCue ? activeCue.orig : seg.text;
-    const zhPiece = activeCue ? (activeCue.zh || null) : rawZh;
-    const isLive = idx >= 0;
-    const key = [
-      epId,
-      showIdx,
-      isLive ? 1 : 0,
-      0,
-      origPiece,
-      zhPiece ?? "",
-      seg.start,
-      seg.end,
-      fullscreen ? 1 : 0,
-    ].join("\0");
-    if (lastLiveSub && lastLiveSubKey === key) return lastLiveSub;
-    const wrapped = zhPiece ? wrapCjkLines(zhPiece, fullscreen ? 22 : 16) : { lines: [], compact: false };
-    return cacheLiveSub(key, {
-      isLive,
+    const zhPiece = rawZh ? pieceAt(rawZh, true, prog) : null;
+    const wrapped = zhPiece ? wrapCjkLines(zhPiece, mediaFullscreen() ? 22 : 16) : { lines: [], compact: false };
+    return {
+      isLive: idx >= 0,
       inGap: false,
       orig: origPiece,
       zh: zhPiece,
@@ -1183,10 +1049,11 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
       fullZh: rawZh ?? undefined,
       start: seg.start,
       end: seg.end,
-    });
+    };
   });
 
   // 仿 SubCast SubtitleLine：词卡打开时冻结当前画面字幕，防止字幕滚动消失。
+  let heldSubtitle: ReturnType<typeof liveSubtitle> = null;
   const displaySubtitle = computed(() => {
     const live = liveSubtitle();
     if (!wordCardVisible() && !desktopWordCardVisible()) {
@@ -1463,10 +1330,7 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
         embedError.set(null);
         embedReady.set(false);
         embedStarted = false;
-        const curStart = currentTime();
-        embedStartSec.set(Math.floor(curStart));
-        pendingEmbedSeekSec = curStart - Math.floor(curStart) >= 0.05 ? curStart : null;
-        embedBufferAt = null;
+        embedStartSec.set(Math.floor(currentTime()));
         embedInitialRate.set(Math.min(2, untracked(() => rate())));
         videoBuffering.set(true);
         paused.set(false);
@@ -1586,25 +1450,10 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
     notify("该单集暂无可播放的音频或视频地址", "error");
   }
 
-  function jumpTo(seconds: number, opts?: { autoPlay?: boolean }) {
-    if (opts?.autoPlay === false) {
-      listening.cancel();
-      const i = loopLine();
-      if (i !== null && seconds !== timed()[i]?.start) loopLine.set(null);
-      seekTo(seconds, opts);
-      return;
-    }
-    listening.jump(seconds);
-  }
-
-  function seekTo(seconds: number, opts?: { autoPlay?: boolean }) {
-    const autoPlay = opts?.autoPlay ?? true;
-    const shouldPlay = autoPlay || !untracked(() => paused());
+  function seekTo(seconds: number) {
     clearHandoffAutoPlayTimer();
-    if (shouldPlay) {
-      sipTts.stop();
-      if (isGlobalEpisodeActive()) stopGlobalEpisode();
-    }
+    sipTts.stop();
+    if (isGlobalEpisodeActive()) stopGlobalEpisode();
     const dur = duration();
     const sec = Math.max(0, dur > 0 ? Math.min(dur, seconds) : seconds);
     currentTime.set(sec);playhead.set(sec);
@@ -1615,47 +1464,30 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
     const ep = activeEpisodeDetail()?.episode;
     if (ep?.videoId && videoMode() === "embed") {
       if (embedReady()) {
-        if (embedBufferTimer !== undefined) {
-          embedBufferAt = sec;
-        }
-        if (shouldPlay) {
-          videoBuffering.set(true);
-          paused.set(false);
-          registerActiveMediaVideo();
-          sendEmbedCmd({ type: "seek", seconds: sec });
-          sendEmbedCmd({ type: "play" });
-        } else {
-          sendEmbedCmd({ type: "seek", seconds: sec });
-        }
+        videoBuffering.set(true);
+        paused.set(false);
+        registerActiveMediaVideo();
+        sendEmbedCmd({ type: "seek", seconds: sec });
+        sendEmbedCmd({ type: "play" });
       } else {
-        // Store pending seek in a plain variable so the mounted <WebView> never reloads.
-        pendingEmbedSeekSec = sec;
+        embedStartSec.set(Math.floor(sec));
       }
       return;
     }
     if (videoStreamUrl() && videoRef) {
+      videoBuffering.set(true);
       videoRef.seek(sec);
-      if (shouldPlay) {
-        videoBuffering.set(true);
-        paused.set(false);
-        registerActiveMediaVideo();
-      }
+      paused.set(false);
+      registerActiveMediaVideo();
       return;
     }
     if (ep?.videoId) {
-      if (shouldPlay) {
-        if (preferEmbedFor(ep.videoId)) switchToEmbedMode();
-        else void loadNativeVideoStream(ep.videoId);
-      }
+      if (preferEmbedFor(ep.videoId)) switchToEmbedMode();
+      else void loadNativeVideoStream(ep.videoId);
       return;
     }
-    if (ep?.audioUrl || activeEpisodeDetail()?.study?.audioPath) {
-      if (!shouldPlay) {
-        audioPlayer?.seek(sec);
-        persistPosition(true);
-        return;
-      }
-      const p = ensureAudioPlayer(playableAudio(ep?.audioUrl ?? ""));
+    if (ep?.audioUrl) {
+      const p = ensureAudioPlayer(playableAudio(ep.audioUrl));
       const req = ++playRequestId;
       audioBuffering.set(true);
       paused.set(false);
@@ -1737,11 +1569,6 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
       if (msg.duration > 0) duration.set(msg.duration);
       sendEmbedCmd({ type: "setRate", rate: Math.min(2, rate()) });
       sendEmbedCmd({ type: "setVolume", volume: level(), muted: muted() });
-      if (pendingEmbedSeekSec !== null) {
-        const target = pendingEmbedSeekSec;
-        pendingEmbedSeekSec = null;
-        sendEmbedCmd({ type: "seek", seconds: target });
-      }
       if (!paused()) {
         sendEmbedCmd({ type: "play" });
       } else {
@@ -1792,11 +1619,7 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
     }
     if (msg.type === "state") {
       if (msg.duration > 0) duration.set(msg.duration);
-      if (
-        Number.isFinite(msg.currentTime) &&
-        msg.currentTime >= 0 &&
-        (msg.state !== -1 || msg.currentTime > 0 || embedStarted)
-      ) {
+      if (msg.currentTime > 0) {
         currentTime.set(msg.currentTime);
         playhead.set(msg.currentTime);
       }
@@ -1806,14 +1629,11 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
       }
       if (msg.state === 1) {
         embedStarted = true;
-        embedBufferAt = null;
-        lastEmbedProgressSec = msg.currentTime;
         clearEmbedTimers();
         paused.set(false);
         videoBuffering.set(false);
       } else if (msg.state === 2) {
         embedStarted = true;
-        embedBufferAt = null;
         clearEmbedTimers();
         paused.set(true);
         videoBuffering.set(false);
@@ -1821,10 +1641,6 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
         persistPosition(true);
       } else if (msg.state === 3) {
         embedStarted = true;
-        embedBufferAt =
-          Number.isFinite(msg.currentTime) && msg.currentTime >= 0
-            ? msg.currentTime
-            : currentTime();
         if (embedStartTimer !== undefined) {
           clearTimeout(embedStartTimer);
           embedStartTimer = undefined;
@@ -1844,7 +1660,6 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
           }, 20_000);
         }
       } else if (msg.state === 0) {
-        embedBufferAt = null;
         clearEmbedTimers();
         paused.set(true);
         videoBuffering.set(false);
@@ -1855,30 +1670,13 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
       return;
     }
     if (msg.type === "time") {
-      if (msg.duration > 0) duration.set(msg.duration);
-      const advanced =
-        embedBufferAt === null
-          ? msg.currentTime > lastEmbedProgressSec + 0.03
-          : msg.currentTime >= embedBufferAt + 0.03;
-      if (embedBufferTimer !== undefined) {
-        if (advanced) {
-          embedStarted = true;
-          embedBufferAt = null;
-          lastEmbedProgressSec = msg.currentTime;
-          clearEmbedTimers();
-          if (!paused()) videoBuffering.set(false);
-        }
-      } else if (msg.currentTime > 0 || embedStarted) {
-        embedStarted = true;
-        if (embedStartTimer !== undefined || embedWarmTimer !== undefined) {
-          clearEmbedTimers();
-        }
-        lastEmbedProgressSec = msg.currentTime;
-        if (!paused()) videoBuffering.set(false);
-      }
+      embedStarted = true;
+      clearEmbedTimers();
       currentTime.set(msg.currentTime);
       listening.progress(msg.currentTime, activeSegmentIndex());
       persistPosition();
+      if (msg.duration > 0) duration.set(msg.duration);
+      if (!paused()) videoBuffering.set(false);
       return;
     }
     if (msg.type === "error") {
@@ -2121,7 +1919,7 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
         </If>
         <SeekBar cinema={tProps.cinema} fraction={()=>pct()/100} disabled={()=>duration()<=0} resize={w=>scrubWidth.set(w)}
           drag={f=>{dragTime.set(f===null?null:f*duration());surface.interacting.set(f!==null);}}
-          seek={f=>{if(duration()>0)jumpTo(f*duration(),{autoPlay:false});}}/>
+          seek={f=>{if(duration()>0)listening.jump(f*duration());}}/>
 
         <View class="flex-row items-center justify-between gap-2 overflow-hidden">
           <View class="flex-row items-center gap-1.5 flex-1 min-w-0 overflow-hidden">
@@ -2481,10 +2279,7 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
                             embedReady.set(false);
                             embedStarted = false;
                             embedFallbackAttempted = false;
-                            const curStart = currentTime();
-                            embedStartSec.set(Math.floor(curStart));
-                            pendingEmbedSeekSec = curStart - Math.floor(curStart) >= 0.05 ? curStart : null;
-                            embedBufferAt = null;
+                            embedStartSec.set(Math.floor(currentTime()));
                             embedInitialRate.set(Math.min(2, untracked(() => rate())));
                             videoBuffering.set(true);
                             paused.set(false);
@@ -2711,15 +2506,15 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
                       if (!paused()) videoBuffering.set(e.isBuffering);
                     }}
                     onProgress={(e) => {
-                      if (paused()) return;
                       const prev = currentTime();
                       currentTime.set(e.currentTime);
                       listening.progress(e.currentTime,activeSegmentIndex());
                       persistPosition();
                       if (e.duration > 0) duration.set(e.duration);
                       if (
-                        e.currentTime > prev + 0.01 ||
-                        Math.abs(e.currentTime - playAnchorSec) >= 0.05
+                        !paused() &&
+                        (e.currentTime > prev + 0.01 ||
+                          Math.abs(e.currentTime - playAnchorSec) >= 0.05)
                       ) {
                         clearNativeStallTimer();
                         nativeLoadedOnce = true;
@@ -3387,7 +3182,7 @@ export function MediaWorkspace(props: { sidebarInline?: boolean; onToggleNavigat
             <If when={focused()}>
               <MediaFocusBar width={readingWidth()} video={Boolean(det().episode.videoId)}
                 paused={paused} loading={isPlaybackLoading} time={currentTime} duration={duration}
-                rate={rate} toggle={togglePlay} seek={sec=>jumpTo(sec,{autoPlay:false})} changeRate={changeSpeed}/>
+                rate={rate} toggle={togglePlay} seek={listening.jump} changeRate={changeSpeed}/>
             </If>
           </>
         )}

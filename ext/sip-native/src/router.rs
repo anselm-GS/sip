@@ -25,21 +25,6 @@ fn apply_media_show_names(db: &RssDb, shows: &mut [subcast_core::model::Show]) {
     }
 }
 
-fn collect_unique_ids(payload: &Value, key: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    if let Some(arr) = payload.get(key).and_then(Value::as_array) {
-        for v in arr {
-            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                if seen.insert(s.to_string()) {
-                    out.push(s.to_string());
-                }
-            }
-        }
-    }
-    out
-}
-
 pub fn dispatch(route: &str, body: &str) -> Result<String> {
     if route.starts_with("/history/") {
         return crate::visit_history::dispatch_json(route, body);
@@ -51,55 +36,20 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
         serde_json::from_str(body).map_err(|e| anyhow!("请求 JSON 解析失败：{e}"))?
     };
 
-    let result: Value = if let Some(v) = dispatch_core(&state, route, &payload)? {
-        v
-    } else if let Some(v) = dispatch_rss_and_luminaries(&state, route, &payload)? {
-        v
-    } else if let Some(v) = dispatch_media_and_knowledge(&state, route, &payload)? {
-        v
-    } else if let Some(v) = dispatch_settings_and_books(&state, route, &payload)? {
-        v
-    } else if let Some(v) = dispatch_social_and_assistant(&state, route, &payload)? {
-        v
-    } else {
-        return Err(anyhow!("未知接口路由：{route}"));
-    };
-
-    Ok(serde_json::to_string(&result)?)
-}
-
-#[inline(never)]
-fn dispatch_core(state: &std::sync::Arc<SipState>, route: &str, payload: &Value) -> Result<Option<Value>> {
-    let value: Value = match route {
+    let result: Value = match route {
         // ── Bootstrap & Tasks ────────────────────────────────────────────────
         "/bootstrap" => {
-            static X_TABLES_ENSURED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !X_TABLES_ENSURED.load(std::sync::atomic::Ordering::Acquire) {
-                if x_bookmarks::ensure_x_tables(&state).is_ok() {
-                    X_TABLES_ENSURED.store(true, std::sync::atomic::Ordering::Release);
-                }
-            }
-            let critical_only = payload
-                .get("scope")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s == "critical");
+            let _ = x_bookmarks::ensure_x_tables(&state);
             let db = state.rss_read();
             let sources = db.list_qiaomu_sources()?;
             let personal_feeds = db.list_personal_feeds()?;
             let folders = db.list_feed_folders();
-            let folder_parents = db.get_feed_folder_parents_for_folders(&folders);
+            let folder_parents = db.get_feed_folder_parents();
             let show_groups = db.get_media_show_groups();
             let obsidian_sources = db.list_obsidian_sources().unwrap_or_default();
             let subscription_order = db.get_subscription_order();
-            let (all_labels, book_hl_counts) = if critical_only {
-                (Vec::new(), std::collections::HashMap::new())
-            } else {
-                (
-                    db.list_all_labels(),
-                    db.count_highlights_by_kind("book").unwrap_or_default(),
-                )
-            };
+            let all_labels = db.list_all_labels();
+            let book_hl_counts = db.count_highlights_by_kind("book").unwrap_or_default();
             let x_bookmark_count: i64 = db
                 .conn()
                 .query_row("SELECT COUNT(*) FROM x_bookmarks_meta", [], |r| r.get(0))
@@ -110,64 +60,39 @@ fn dispatch_core(state: &std::sync::Arc<SipState>, route: &str, payload: &Value)
                 let db = state.rss_read();
                 apply_media_show_names(&db, &mut shows);
             }
-            let (link_count, local_count) =
-                subcast_core::db::count_single_collections(&state.subcast.db.lock())
-                    .unwrap_or((0, 0));
-            if critical_only {
-                json!({
-                    "scope": "critical",
-                    "qiaomuSources": sources,
-                    "personalFeeds": personal_feeds,
-                    "folders": folders,
-                    "folderParents": folder_parents,
-                    "showGroups": show_groups,
-                    "shows": shows,
-                    "mediaCollections": { "linkCount": link_count, "localCount": local_count },
-                    "bookServer": {
-                        "baseUrl": state.book_server.base_url(),
-                        "engineUrl": state.book_server.engine_url(),
-                        "token": state.book_server.token,
-                        "legadoSupported": true,
-                    },
-                    "obsidianSources": obsidian_sources,
-                    "subscriptionOrder": subscription_order,
-                    "vaultRevision": obsidian_source::current_vault_revision(),
-                    "xBookmarkCount": x_bookmark_count,
-                })
-            } else {
-                let settings = media::get_unified_settings(&state)?;
-                let mut books = state.book_db.lock().list_books()?;
-                crate::book_source::db::attach_serial_meta(&state.book_db.lock(), &mut books);
-                for b in &mut books {
-                    b.highlight_count = book_hl_counts.get(&b.id).copied().unwrap_or(0);
-                }
-                let book_appearance = state.book_db.lock().get_appearance();
-                let book_prompts = state.book_db.lock().get_quick_prompts();
-                json!({
-                    "qiaomuSources": sources,
-                    "personalFeeds": personal_feeds,
-                    "folders": folders,
-                    "folderParents": folder_parents,
-                    "showGroups": show_groups,
-                    "shows": shows,
-                    "mediaCollections": { "linkCount": link_count, "localCount": local_count },
-                    "settings": settings,
-                    "books": books,
-                    "bookAppearance": book_appearance,
-                    "bookPrompts": book_prompts,
-                    "bookServer": {
-                        "baseUrl": state.book_server.base_url(),
-                        "engineUrl": state.book_server.engine_url(),
-                        "token": state.book_server.token,
-                        "legadoSupported": true,
-                    },
-                    "obsidianSources": obsidian_sources,
-                    "subscriptionOrder": subscription_order,
-                    "allLabels": all_labels,
-                    "vaultRevision": obsidian_source::current_vault_revision(),
-                    "xBookmarkCount": x_bookmark_count,
-                })
+            let settings = media::get_unified_settings(&state)?;
+            let mut books = state.book_db.lock().list_books()?;
+            crate::book_source::db::attach_serial_meta(&state.book_db.lock(), &mut books);
+            for b in &mut books {
+                b.highlight_count = book_hl_counts.get(&b.id).copied().unwrap_or(0);
             }
+            let book_appearance = state.book_db.lock().get_appearance();
+            let book_prompts = state.book_db.lock().get_quick_prompts();
+            let (link_count, local_count) = subcast_core::db::count_single_collections(&state.subcast.db.lock()).unwrap_or((0, 0));
+            json!({
+                "qiaomuSources": sources,
+                "personalFeeds": personal_feeds,
+                "folders": folders,
+                "folderParents": folder_parents,
+                "showGroups": show_groups,
+                "shows": shows,
+                "mediaCollections": { "linkCount": link_count, "localCount": local_count },
+                "settings": settings,
+                "books": books,
+                "bookAppearance": book_appearance,
+                "bookPrompts": book_prompts,
+                "bookServer": {
+                    "baseUrl": state.book_server.base_url(),
+                    "engineUrl": state.book_server.engine_url(),
+                    "token": state.book_server.token,
+                    "legadoSupported": true,
+                },
+                "obsidianSources": obsidian_sources,
+                "subscriptionOrder": subscription_order,
+                "allLabels": all_labels,
+                "vaultRevision": obsidian_source::current_vault_revision(),
+                "xBookmarkCount": x_bookmark_count,
+            })
         }
         "/media/study" => state.rt.block_on(crate::study::action(&state,&payload))?,
         "/media/shadow/status" => crate::shadow_rpc::status(&state, &payload),
@@ -440,11 +365,11 @@ fn dispatch_core(state: &std::sync::Arc<SipState>, route: &str, payload: &Value)
             let (origin, source_id, local_path, was_unread, allowed_roots) = {
                 let db = state.rss_db.lock();
                 let Some(art) = db.get_article(id)? else {
-                    return Ok(Some(json!({
+                    return Ok(json!({
                         "ok": true,
                         "deleted": false,
                         "trashedFile": false,
-                    })));
+                    }).to_string());
                 };
                 let roots: Vec<std::path::PathBuf> = if art.origin == "obsidian" {
                     db.list_obsidian_sources()
@@ -579,7 +504,7 @@ fn dispatch_core(state: &std::sync::Arc<SipState>, route: &str, payload: &Value)
             json!({ "path": path })
         }
         "/obsidian/sources" => {
-            let sources = state.rss_read().list_obsidian_sources()?;
+            let sources = state.rss_db.lock().list_obsidian_sources()?;
             json!({
                 "sources": sources,
                 "revision": obsidian_source::current_vault_revision(),
@@ -610,31 +535,6 @@ fn dispatch_core(state: &std::sync::Arc<SipState>, route: &str, payload: &Value)
             let folders = db.list_feed_folders();
             json!({ "sources": sources, "folders": folders })
         }
-        "/obsidian/sources/batch-update" => {
-            let ids = collect_unique_ids(&payload, "ids");
-            let group = payload.get("group").and_then(Value::as_str).unwrap_or("").trim();
-            let db = state.rss_db.lock();
-            if !ids.is_empty() {
-                for id in &ids {
-                    db.conn().execute(
-                        "UPDATE obsidian_sources SET group_name = ?2 WHERE id = ?1",
-                        rusqlite::params![id, group],
-                    )?;
-                }
-                if !group.is_empty() {
-                    let _ = db.create_feed_folder(group);
-                }
-            }
-            let obsidian_sources = db.list_obsidian_sources().unwrap_or_default();
-            let folders = db.list_feed_folders();
-            let folder_parents = db.get_feed_folder_parents_for_folders(&folders);
-            json!({
-                "ok": true,
-                "obsidianSources": obsidian_sources,
-                "folders": folders,
-                "folderParents": folder_parents,
-            })
-        }
         "/obsidian/source/add" => {
             let raw_path = payload
                 .get("folderPath")
@@ -648,7 +548,7 @@ fn dispatch_core(state: &std::sync::Arc<SipState>, route: &str, payload: &Value)
             }
             let canon_pb = std::fs::canonicalize(&pb).unwrap_or(pb.clone());
             let canon = obsidian_source::normalize_folder_path(&canon_pb);
-            for other in state.rss_read().list_obsidian_sources()? {
+            for other in state.rss_db.lock().list_obsidian_sources()? {
                 let path = std::path::Path::new(&canon);
                 let old = std::path::Path::new(&other.folder_path);
                 if path == old || (other.recursive && path.starts_with(old))
@@ -923,14 +823,6 @@ fn dispatch_core(state: &std::sync::Arc<SipState>, route: &str, payload: &Value)
             serde_json::to_value(crate::watchdog::export_diagnostic_bundle(&state)?)?
         }
         "/capabilities/list" => crate::capabilities::capabilities_catalog_json(),
-        _ => return Ok(None),
-    };
-    Ok(Some(value))
-}
-
-#[inline(never)]
-fn dispatch_rss_and_luminaries(state: &std::sync::Arc<SipState>, route: &str, payload: &Value) -> Result<Option<Value>> {
-    let value: Value = match route {
         "/rss/mark-all-read" => {
             let origin = payload.get("origin").and_then(Value::as_str);
             let source_id = payload.get("sourceId").and_then(Value::as_str);
@@ -1019,7 +911,7 @@ fn dispatch_rss_and_luminaries(state: &std::sync::Arc<SipState>, route: &str, pa
                     let feeds = state.rss_read().list_personal_feeds()?;
                     Ok::<Value, anyhow::Error>(json!({ "feeds": ok, "items": items, "added": added, "personalFeeds": feeds }))
                 } else if let Some(fid) = feed_id.filter(|s| !s.is_empty()) {
-                    let existing = state.rss_read().get_personal_feed(fid)?;
+                    let existing = state.rss_db.lock().get_personal_feed(fid)?;
                     let (count, added) = if let Some(ref f) = existing {
                         if f.feed_kind == "social" {
                             social::refresh_social_feed(&state, f).await?
@@ -1154,11 +1046,10 @@ fn dispatch_rss_and_luminaries(state: &std::sync::Arc<SipState>, route: &str, pa
             })
         }
         "/rss/folders/list" => {
-            let db = state.rss_read();
-            let folders = db.list_feed_folders();
+            let db = state.rss_db.lock();
             json!({
-                "folders": folders,
-                "folderParents": db.get_feed_folder_parents_for_folders(&folders),
+                "folders": db.list_feed_folders(),
+                "folderParents": db.get_feed_folder_parents(),
                 "showGroups": db.get_media_show_groups(),
             })
         }
@@ -1317,86 +1208,6 @@ fn dispatch_rss_and_luminaries(state: &std::sync::Arc<SipState>, route: &str, pa
             let mut shows = subcast_core::db::list_shows(&state.subcast.db.lock())?;
             apply_media_show_names(&db, &mut shows);
             json!({ "shows": shows, "showGroups": show_groups, "folders": folders })
-        }
-        "/media/shows/batch-update" => {
-            let ids = collect_unique_ids(&payload, "ids");
-            let group = payload.get("group").and_then(Value::as_str).unwrap_or("").trim();
-            let db = state.rss_db.lock();
-            let mut show_groups = db.get_media_show_groups();
-            if !ids.is_empty() {
-                let mut changed = false;
-                for id in &ids {
-                    if group.is_empty() {
-                        if show_groups.remove(id).is_some() {
-                            changed = true;
-                        }
-                    } else if show_groups.get(id).map(String::as_str) != Some(group) {
-                        show_groups.insert(id.clone(), group.to_string());
-                        changed = true;
-                    }
-                }
-                if changed {
-                    if !group.is_empty() {
-                        let _ = db.create_feed_folder(group);
-                    }
-                    db.set_kv("media_show_groups", &serde_json::to_string(&show_groups)?)?;
-                    let now = chrono::Utc::now().timestamp_millis();
-                    let _ = db.set_kv("subscriptions_org_updated_at", &now.to_string());
-                }
-            }
-            let folders = db.list_feed_folders();
-            let folder_parents = db.get_feed_folder_parents_for_folders(&folders);
-            let mut shows = subcast_core::db::list_shows(&state.subcast.db.lock())?;
-            apply_media_show_names(&db, &mut shows);
-            json!({
-                "ok": true,
-                "showGroups": show_groups,
-                "shows": shows,
-                "folders": folders,
-                "folderParents": folder_parents,
-            })
-        }
-        "/media/shows/batch-delete" => {
-            let ids = collect_unique_ids(&payload, "ids");
-            for id in &ids {
-                crate::show_history::cancel_show_history(id);
-            }
-            let mut failed_ids: Vec<String> = Vec::new();
-            let mut deleted_ids: Vec<String> = Vec::new();
-            let mut shows = {
-                let conn = state.subcast.db.lock();
-                for id in &ids {
-                    match subcast_core::db::delete_show(&conn, id, None) {
-                        Ok(()) => deleted_ids.push(id.clone()),
-                        Err(_) => failed_ids.push(id.clone()),
-                    }
-                }
-                subcast_core::db::list_shows(&conn)?
-            };
-            let db = state.rss_db.lock();
-            let mut show_groups = db.get_media_show_groups();
-            let mut groups_changed = false;
-            for id in &deleted_ids {
-                if show_groups.remove(id).is_some() {
-                    groups_changed = true;
-                }
-            }
-            if groups_changed {
-                db.set_kv("media_show_groups", &serde_json::to_string(&show_groups)?)?;
-                let now = chrono::Utc::now().timestamp_millis();
-                let _ = db.set_kv("subscriptions_org_updated_at", &now.to_string());
-            }
-            apply_media_show_names(&db, &mut shows);
-            let folders = db.list_feed_folders();
-            let folder_parents = db.get_feed_folder_parents_for_folders(&folders);
-            json!({
-                "ok": true,
-                "shows": shows,
-                "showGroups": show_groups,
-                "folders": folders,
-                "folderParents": folder_parents,
-                "failedIds": failed_ids,
-            })
         }
         "/rss/personal/delete" => {
             let id = payload
@@ -1620,14 +1431,6 @@ fn dispatch_rss_and_luminaries(state: &std::sync::Arc<SipState>, route: &str, pa
                 .rt
                 .block_on(media::search_media(&state, query, country, kind))?
         }
-        _ => return Ok(None),
-    };
-    Ok(Some(value))
-}
-
-#[inline(never)]
-fn dispatch_media_and_knowledge(state: &std::sync::Arc<SipState>, route: &str, payload: &Value) -> Result<Option<Value>> {
-    let value: Value = match route {
         "/media/preview" => {
             let input = payload
                 .get("input")
@@ -1989,7 +1792,7 @@ fn dispatch_media_and_knowledge(state: &std::sync::Arc<SipState>, route: &str, p
                 .unwrap_or(false);
             let fast_mode = payload.get("fastMode").and_then(Value::as_bool);
             let auto_proofread = payload.get("autoProofread").and_then(Value::as_bool);
-            media::start_transcribe_job(state.clone(), id, engine, model, language, skip_shared, fast_mode, auto_proofread)?
+            media::start_transcribe_job(state, id, engine, model, language, skip_shared, fast_mode, auto_proofread)?
         }
         "/media/transcribe-local" => {
             let file_path = payload
@@ -2014,7 +1817,7 @@ fn dispatch_media_and_knowledge(state: &std::sync::Arc<SipState>, route: &str, p
                 .to_string();
             let fast_mode = payload.get("fastMode").and_then(Value::as_bool);
             let auto_proofread = payload.get("autoProofread").and_then(Value::as_bool);
-            media::start_local_file_transcribe(state.clone(), file_path, engine, model, language, fast_mode, auto_proofread)?
+            media::start_local_file_transcribe(state, file_path, engine, model, language, fast_mode, auto_proofread)?
         }
         "/media/transcript/proofread" => {
             let id = payload
@@ -2032,7 +1835,7 @@ fn dispatch_media_and_knowledge(state: &std::sync::Arc<SipState>, route: &str, p
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string);
-            media::start_proofread_job(state.clone(), id, provider, model)?
+            media::start_proofread_job(state, id, provider, model)?
         }
         "/media/translate" => {
             let id = payload
@@ -2051,7 +1854,7 @@ fn dispatch_media_and_knowledge(state: &std::sync::Arc<SipState>, route: &str, p
                 .filter(|s| !s.is_empty())
                 .map(String::from);
             let force = payload.get("force").and_then(Value::as_bool).unwrap_or(false);
-            media::start_translate_job(state.clone(), id, mode, quality, force)?
+            media::start_translate_job(state, id, mode, quality, force)?
         }
         "/media/translate-line" => {
             let id = payload
@@ -2327,7 +2130,7 @@ fn dispatch_media_and_knowledge(state: &std::sync::Arc<SipState>, route: &str, p
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("缺少模型 id"))?
                 .to_string();
-            media::start_model_download(state.clone(), id)?
+            media::start_model_download(state, id)?
         }
 
         // ── Knowledge Studio: Highlights, Quote Posters & Vocab SRS ──────────
@@ -2336,7 +2139,7 @@ fn dispatch_media_and_knowledge(state: &std::sync::Arc<SipState>, route: &str, p
             let query = payload.get("query").and_then(Value::as_str);
             let source_id = payload.get("sourceId").and_then(Value::as_str);
             if let Some(sid) = source_id.filter(|s| !s.is_empty()) {
-                let items = state.rss_read().list_highlights_for_source(sid)?;
+                let items = state.rss_db.lock().list_highlights_for_source(sid)?;
                 json!({ "highlights": items })
             } else {
                 knowledge::list_highlights(&state, kind, query)?
@@ -2503,14 +2306,6 @@ fn dispatch_media_and_knowledge(state: &std::sync::Arc<SipState>, route: &str, p
 
         // ── Unified Settings, Local Agents, TTS Preview & Network Check ──────
         "/settings/get" => media::get_unified_settings(&state)?,
-        _ => return Ok(None),
-    };
-    Ok(Some(value))
-}
-
-#[inline(never)]
-fn dispatch_settings_and_books(state: &std::sync::Arc<SipState>, route: &str, payload: &Value) -> Result<Option<Value>> {
-    let value: Value = match route {
         "/settings/save" => media::save_unified_settings(&state, &payload)?,
         "/agents/detect" => {
             let background = payload.get("background").and_then(Value::as_bool).unwrap_or(false);
@@ -2673,7 +2468,7 @@ fn dispatch_settings_and_books(state: &std::sync::Arc<SipState>, route: &str, pa
         }
 
         // ── Conversational AI Explainer Video Generation (HTML/SVG + TTS + WKWebView -> MP4)
-        "/ai/video-start" => crate::video_gen::start_video_job(&state, payload.clone())?,
+        "/ai/video-start" => crate::video_gen::start_video_job(&state, payload)?,
         "/ai/video-status" => {
             let job_id = payload
                 .get("jobId")
@@ -3633,14 +3428,6 @@ fn dispatch_settings_and_books(state: &std::sync::Arc<SipState>, route: &str, pa
         "/books/sources/recap-context" => crate::book_source::rpc_recap_context(&state, &payload)?,
 
         // ── For You Local Privacy-First Recommender & Behavior Signals ───────
-        _ => return Ok(None),
-    };
-    Ok(Some(value))
-}
-
-#[inline(never)]
-fn dispatch_social_and_assistant(state: &std::sync::Arc<SipState>, route: &str, payload: &Value) -> Result<Option<Value>> {
-    let value: Value = match route {
         "/recommend/feed" => {
             let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(18) as usize;
             let kind = payload.get("kind").and_then(Value::as_str);
@@ -3751,7 +3538,7 @@ fn dispatch_social_and_assistant(state: &std::sync::Arc<SipState>, route: &str, 
             briefing_video::get_briefing_video_state(&state, date)?
         }
         "/recommend/briefing/video-start" => {
-            briefing_video::start_briefing_video(&state, payload.clone())?
+            briefing_video::start_briefing_video(&state, payload)?
         }
         "/recommend/briefing/video-export-cover" => {
             briefing_video::export_briefing_cover(&payload)?
@@ -4196,7 +3983,8 @@ fn dispatch_social_and_assistant(state: &std::sync::Arc<SipState>, route: &str, 
             state.rt.block_on(async {
                 if let Some(fid) = feed_id.filter(|s| !s.is_empty()) {
                     let feed = state
-                        .rss_read()
+                        .rss_db
+                        .lock()
                         .get_personal_feed(fid)?
                         .ok_or_else(|| anyhow!("动态订阅源不存在：{fid}"))?;
                     let (count, added) = if feed.feed_kind == "social" {
@@ -4315,9 +4103,10 @@ fn dispatch_social_and_assistant(state: &std::sync::Arc<SipState>, route: &str, 
                 .block_on(stats::generate_portrait(&state, range, stream_key))?
         }
 
-        _ => return Ok(None),
+        _ => return Err(anyhow!("未知接口路由：{route}")),
     };
-    Ok(Some(value))
+
+    Ok(serde_json::to_string(&result)?)
 }
 
 fn append_chat_turns(state: &SipState, payload: &Value) -> Result<Value> {

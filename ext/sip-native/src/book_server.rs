@@ -1,24 +1,17 @@
 /**
  * [INPUT]: bilibili::playback 续签已登记的播放流。book_source 读取在线书。transport 限制自定义书源的网络请求。book_fonts 核实受管路径。font_catalog 提供已校验的预览字节。depends on tokio::net::TcpListener, tokio::io, book_db::BookDb, system_fonts::resolve_system_font_path, hackerbooks::cover, assets/book-engine/, assets/fonts/ 和 Joka 离线脚本
- * [OUTPUT]: B 站播放流拒绝访问时用原请求头重试一次。 按令牌返回在线书清单和章节。自定义代理仅访问启用书源的原站。小红书两类图床共用来源标头。/fonts/catalog/ 只读本次预览，校验会话令牌。提供 /fonts/system/ 本机白名单字体直出、/vault-asset（含视频 MIME、HEAD 与 HTTP Range 206）、/img-proxy 防盗链图片代理（内容寻址 64 MB/7 天磁盘缓存 + 5 分钟负缓存 + singleflight 去重）、/site-favicon 网站图标磁盘缓存代理（singleflight 去重 + 负缓存 + 多源回退）与 /yt-embed（双栈 127.0.0.1+[::1] 绑定、strict-origin-when-cross-origin Referrer-Policy、无边框 yt-shield 交互层、YT.Player 守卫、exact 亚秒定位、90ms 仅播放态轮询与 setTimeout 152/153 回退）。连接数上限 128，请求头循环读取上限 32 KB / 10s 超时，serve_file_with_range 全程 64 KB 恒定内存异步流式传输并支持 HEAD。exports BookAssetServer serving embedded offline book engine, fonts, covers, and HTTP Range-streamed book files on localhost/127.0.0.1
+ * [OUTPUT]: B 站播放流拒绝访问时用原请求头重试一次。 按令牌返回在线书清单和章节。自定义代理仅访问启用书源的原站。小红书两类图床共用来源标头。/fonts/catalog/ 只读本次预览，校验会话令牌。提供 /fonts/system/ 本机白名单字体直出、/vault-asset（含视频 MIME、HEAD 与 HTTP Range 206）、/img-proxy 防盗链图片代理（微博/X/公众号）、/site-favicon 网站图标磁盘缓存代理与 /yt-embed（双栈 127.0.0.1+[::1] 绑定、strict-origin-when-cross-origin Referrer-Policy、无边框 yt-shield 交互层与 YT.Player 双向控制桥）。exports BookAssetServer serving embedded offline book engine, fonts, covers, and HTTP Range-streamed book files on localhost/127.0.0.1
  * [POS]: Zero-CORS local loopback HTTP server powering WKWebView book canvas and native Bookshelf cover images
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::book_db::BookDb;
 use anyhow::Result;
 use parking_lot::Mutex;
-use std::collections::HashMap;
-use std::io::SeekFrom;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
-
-const MAX_ACTIVE_CONNS: usize = 128;
-const MAX_REQ_HEADER_BYTES: usize = 32 * 1024;
-const REQ_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const FILE_STREAM_BUF_BYTES: usize = 64 * 1024;
 
 const ENGINE_HTML: &[u8] = include_bytes!("../assets/book-engine/index.html");
 const ENGINE_JS_GZ: &[u8] = include_bytes!("../assets/book-engine/book-engine.js.gz");
@@ -60,28 +53,22 @@ impl BookAssetServer {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let port = listener.local_addr()?.port();
             let listener_v6 = TcpListener::bind(("::1", port)).await.ok();
-            let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_CONNS));
             let spawn_accept = |l: TcpListener| {
                 let db = Arc::clone(&book_db);
                 let tok = tok_clone.clone();
                 let roots = Arc::clone(&roots_clone);
                 let dir = data_dir.clone();
-                let sem = Arc::clone(&conn_sem);
                 tokio::spawn(async move {
                     let mut accept_err_streak = 0u32;
                     loop {
                         match l.accept().await {
                             Ok((stream, _)) => {
                                 accept_err_streak = 0;
-                                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
-                                    break;
-                                };
                                 let db = Arc::clone(&db);
                                 let tok = tok.clone();
                                 let roots = Arc::clone(&roots);
                                 let dir = dir.clone();
                                 tokio::spawn(async move {
-                                    let _permit = permit;
                                     let _ = handle_conn(stream, port, db, &tok, roots, dir).await;
                                 });
                             }
@@ -458,22 +445,12 @@ fn is_valid_youtube_id(id: &str) -> bool {
     id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn build_youtube_embed_html(
-    video_id: &str,
-    start_sec: u64,
-    autoplay: bool,
-    rate: f64,
-    exact_start: Option<f64>,
-) -> Option<String> {
+fn build_youtube_embed_html(video_id: &str, start_sec: u64, autoplay: bool, rate: f64) -> Option<String> {
     if !is_valid_youtube_id(video_id) {
         return None;
     }
     let clamped_rate = if rate.is_finite() { rate.clamp(0.5, 2.0) } else { 1.0 };
     let auto_str = if autoplay { "1" } else { "0" };
-    let exact_js = match exact_start.filter(|v| v.is_finite() && *v >= 0.0) {
-        Some(v) => format!("{v:.3}"),
-        None => "null".to_string(),
-    };
     Some(format!(
         r#"<!doctype html>
 <html lang="zh-CN">
@@ -496,7 +473,6 @@ fn build_youtube_embed_html(
 (function() {{
   var VIDEO_ID = "{video_id}";
   var START_SEC = {start_sec};
-  var EXACT_START = {exact_js};
   var AUTOPLAY = {auto_str};
   var RATE = {clamped_rate};
   var hosts = ["https://www.youtube.com", "https://www.youtube-nocookie.com"];
@@ -532,30 +508,8 @@ fn build_youtube_embed_html(
     }} catch (_) {{}}
   }}
 
-  function stopPoll() {{
-    if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
-  }}
-
-  function startPoll() {{
-    if (pollTimer || disposed || !player || !ready) return;
-    pollTimer = setInterval(function() {{
-      if (disposed || !player || !ready) return;
-      try {{
-        if (typeof player.getPlayerState === "function" && player.getPlayerState() !== 1) {{
-          stopPoll();
-          return;
-        }}
-        var ct = player.getCurrentTime();
-        var d = Number(player.getDuration()) || 0;
-        if (typeof ct === "number" && isFinite(ct) && (started || ct > 0)) {{
-          post({{ type: "time", currentTime: ct, duration: d }});
-        }}
-      }} catch (_) {{}}
-    }}, 90);
-  }}
-
   function clearTimers() {{
-    stopPoll();
+    if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
     if (readyTimer) {{ clearTimeout(readyTimer); readyTimer = null; }}
     if (autoplayTimer) {{ clearTimeout(autoplayTimer); autoplayTimer = null; }}
   }}
@@ -606,12 +560,6 @@ fn build_youtube_embed_html(
       if (!ready && !disposed) post({{ type: "error", code: "timeout" }});
     }}, 20000);
 
-    if (!window.YT || !window.YT.Player) {{
-      clearTimeout(readyTimer);
-      readyTimer = null;
-      post({{ type: "error", code: "api-load" }});
-      return;
-    }}
     player = new window.YT.Player(iframe, {{
       events: {{
         onReady: function() {{
@@ -621,9 +569,6 @@ fn build_youtube_embed_html(
           readyTimer = null;
           hideCaptions();
           applyPrefs();
-          if (EXACT_START !== null && Math.abs(EXACT_START - Math.floor(START_SEC)) >= 0.05) {{
-            try {{ player.seekTo(EXACT_START, true); }} catch (_) {{}}
-          }}
           var dur = 0;
           try {{ dur = Number(player.getDuration()) || 0; }} catch (_) {{}}
           post({{ type: "ready", duration: dur }});
@@ -637,11 +582,16 @@ fn build_youtube_embed_html(
               }} catch (_) {{}}
             }}, 3500);
           }}
-          try {{
-            if (typeof player.getPlayerState === "function" && player.getPlayerState() === 1) {{
-              startPoll();
-            }}
-          }} catch (_) {{}}
+          pollTimer = setInterval(function() {{
+            if (disposed || !player || !ready) return;
+            try {{
+              var ct = player.getCurrentTime();
+              var d = Number(player.getDuration()) || 0;
+              if (typeof ct === "number" && isFinite(ct) && (started || ct > 0)) {{
+                post({{ type: "time", currentTime: ct, duration: d }});
+              }}
+            }} catch (_) {{}}
+          }}, 250);
         }},
         onStateChange: function(e) {{
           if (disposed) return;
@@ -649,9 +599,6 @@ fn build_youtube_embed_html(
           if (e.data === 1) {{
             hideCaptions();
             applyPrefs();
-            startPoll();
-          }} else {{
-            stopPoll();
           }}
           var ct = 0, d = 0;
           try {{ ct = Number(player.getCurrentTime()) || 0; }} catch (_) {{}}
@@ -662,12 +609,11 @@ fn build_youtube_embed_html(
           if (disposed) return;
           clearTimeout(readyTimer);
           readyTimer = null;
-          stopPoll();
           var code = e && e.data;
           if ((code === 152 || code === 153) && hostIdx === 0) {{
             hostIdx = 1;
             post({{ type: "host-switch", host: "youtube-nocookie" }});
-            setTimeout(mountPlayer, 0);
+            mountPlayer();
             return;
           }}
           post({{ type: "error", code: code }});
@@ -832,260 +778,6 @@ pub(crate) fn is_allowed_luminary_thumb_url(url: &str) -> bool {
     ]
     .iter()
     .any(|d| host_matches(&host, d))
-}
-
-const IMG_PROXY_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
-const IMG_PROXY_POS_TTL_SECS: u64 = 7 * 86_400;
-const IMG_PROXY_NEG_TTL_SECS: u64 = 300;
-const IMG_PROXY_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
-const IMG_PROXY_PRUNE_INTERVAL_SECS: u64 = 30;
-const MAX_INMEM_NEG_ENTRIES: usize = 1024;
-
-type CachedBinaryResult = Option<(Vec<u8>, String)>;
-
-struct Singleflight<R: Clone> {
-    flights: Mutex<HashMap<String, watch::Receiver<Option<R>>>>,
-}
-
-impl<R: Clone> Singleflight<R> {
-    fn new() -> Self {
-        Self {
-            flights: Mutex::new(HashMap::new()),
-        }
-    }
-
-    async fn run<F, Fut>(&self, key: String, work: F) -> R
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = R>,
-    {
-        let slot = {
-            let mut map = self.flights.lock();
-            if let Some(rx) = map.get(&key) {
-                Err(rx.clone())
-            } else {
-                let (tx, rx) = watch::channel(None);
-                map.insert(key.clone(), rx);
-                Ok(tx)
-            }
-        };
-        match slot {
-            Ok(tx) => {
-                struct FlightGuard<'a, T: Clone> {
-                    map: &'a Mutex<HashMap<String, watch::Receiver<Option<T>>>>,
-                    key: String,
-                }
-                impl<T: Clone> Drop for FlightGuard<'_, T> {
-                    fn drop(&mut self) {
-                        self.map.lock().remove(&self.key);
-                    }
-                }
-                let _guard = FlightGuard {
-                    map: &self.flights,
-                    key,
-                };
-                let value = work().await;
-                let _ = tx.send(Some(value.clone()));
-                value
-            }
-            Err(mut rx) => {
-                if let Some(v) = rx.borrow().clone() {
-                    return v;
-                }
-                while rx.changed().await.is_ok() {
-                    if let Some(v) = rx.borrow().clone() {
-                        return v;
-                    }
-                }
-                // Leader dropped without publishing; fall back to direct call once.
-                work().await
-            }
-        }
-    }
-}
-
-static IMG_PROXY_FLIGHTS: LazyLock<Singleflight<CachedBinaryResult>> =
-    LazyLock::new(Singleflight::new);
-static FAVICON_FLIGHTS: LazyLock<Singleflight<CachedBinaryResult>> =
-    LazyLock::new(Singleflight::new);
-static IMG_PROXY_NEG_MEM: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static IMG_PROXY_LAST_PRUNE_SECS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static IMG_PROXY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn img_proxy_cache_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("cache").join("img-proxy")
-}
-
-fn read_img_proxy_cache(cache_dir: &Path, key: &str, neg_mem_key: &str) -> FaviconCacheEntry {
-    let bin_path = cache_dir.join(format!("{key}.bin"));
-    let meta_path = cache_dir.join(format!("{key}.meta"));
-    if is_file_fresh(&bin_path, IMG_PROXY_POS_TTL_SECS) {
-        if let Ok(bytes) = std::fs::read(&bin_path) {
-            if !bytes.is_empty() {
-                let ct = std::fs::read_to_string(&meta_path)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "image/jpeg".to_string());
-                return FaviconCacheEntry::Hit(bytes, ct);
-            }
-        }
-    }
-    let miss_path = cache_dir.join(format!("{key}.miss"));
-    if is_file_fresh(&miss_path, IMG_PROXY_NEG_TTL_SECS) {
-        return FaviconCacheEntry::Miss;
-    }
-    let neg_hit = {
-        let mut neg = IMG_PROXY_NEG_MEM.lock();
-        if let Some(exp) = neg.get(neg_mem_key).copied() {
-            if std::time::Instant::now() < exp {
-                true
-            } else {
-                neg.remove(neg_mem_key);
-                false
-            }
-        } else {
-            false
-        }
-    };
-    if neg_hit {
-        return FaviconCacheEntry::Miss;
-    }
-    FaviconCacheEntry::Expired
-}
-
-fn write_img_proxy_cache_hit(cache_dir: &Path, key: &str, neg_mem_key: &str, bytes: &[u8], mime: &str) {
-    if bytes.is_empty() || bytes.len() > IMG_PROXY_MAX_ENTRY_BYTES {
-        return;
-    }
-    if std::fs::create_dir_all(cache_dir).is_err() {
-        return;
-    }
-    let seq = IMG_PROXY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_bin = cache_dir.join(format!("{key}.{}.{seq}.bin.tmp", std::process::id()));
-    let tmp_meta = cache_dir.join(format!("{key}.{}.{seq}.meta.tmp", std::process::id()));
-    let bin_path = cache_dir.join(format!("{key}.bin"));
-    let meta_path = cache_dir.join(format!("{key}.meta"));
-    let miss_path = cache_dir.join(format!("{key}.miss"));
-    let clean_mime = mime.split(';').next().unwrap_or("image/jpeg").trim();
-    if std::fs::write(&tmp_bin, bytes).is_ok() {
-        if std::fs::rename(&tmp_bin, &bin_path).is_ok() {
-            if std::fs::write(&tmp_meta, clean_mime.as_bytes()).is_ok() {
-                let _ = std::fs::rename(&tmp_meta, &meta_path);
-            } else {
-                let _ = std::fs::remove_file(&tmp_meta);
-            }
-            let _ = std::fs::remove_file(&miss_path);
-            IMG_PROXY_NEG_MEM.lock().remove(neg_mem_key);
-        } else {
-            let _ = std::fs::remove_file(&tmp_bin);
-        }
-    }
-    maybe_prune_img_proxy_cache(cache_dir);
-}
-
-fn write_img_proxy_cache_miss(cache_dir: &Path, key: &str, neg_mem_key: &str) {
-    {
-        let mut neg = IMG_PROXY_NEG_MEM.lock();
-        if neg.len() >= MAX_INMEM_NEG_ENTRIES {
-            let now = std::time::Instant::now();
-            neg.retain(|_, exp| *exp > now);
-            if neg.len() >= MAX_INMEM_NEG_ENTRIES {
-                if let Some(old_k) = neg.keys().next().cloned() {
-                    neg.remove(&old_k);
-                }
-            }
-        }
-        neg.insert(
-            neg_mem_key.to_string(),
-            std::time::Instant::now() + std::time::Duration::from_secs(IMG_PROXY_NEG_TTL_SECS),
-        );
-    }
-    if std::fs::create_dir_all(cache_dir).is_ok() {
-        let miss_path = cache_dir.join(format!("{key}.miss"));
-        let _ = std::fs::write(&miss_path, b"");
-    }
-}
-
-fn maybe_prune_img_proxy_cache(cache_dir: &Path) {
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let last = IMG_PROXY_LAST_PRUNE_SECS.load(std::sync::atomic::Ordering::Relaxed);
-    if now_secs.saturating_sub(last) < IMG_PROXY_PRUNE_INTERVAL_SECS {
-        return;
-    }
-    if IMG_PROXY_LAST_PRUNE_SECS
-        .compare_exchange(
-            last,
-            now_secs,
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        )
-        .is_ok()
-    {
-        let _ = prune_img_proxy_cache_with_limit(cache_dir, IMG_PROXY_CACHE_MAX_BYTES);
-    }
-}
-
-fn prune_img_proxy_cache_with_limit(cache_dir: &Path, max_bytes: u64) -> u64 {
-    let Ok(rd) = std::fs::read_dir(cache_dir) else {
-        return 0;
-    };
-    let now = std::time::SystemTime::now();
-    let mut live_bins: Vec<(std::time::SystemTime, u64, PathBuf, PathBuf)> = Vec::new();
-    let mut total_bytes = 0u64;
-
-    for entry in rd.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        let age_secs = now.duration_since(modified).map(|d| d.as_secs()).unwrap_or(0);
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        match ext {
-            "miss" => {
-                if age_secs >= IMG_PROXY_NEG_TTL_SECS {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-            "tmp" => {
-                if age_secs >= 300 {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-            "bin" => {
-                let meta_path = path.with_extension("meta");
-                if age_secs >= IMG_PROXY_POS_TTL_SECS {
-                    let _ = std::fs::remove_file(&path);
-                    let _ = std::fs::remove_file(&meta_path);
-                } else {
-                    let size = meta.len();
-                    total_bytes += size;
-                    live_bins.push((modified, size, path, meta_path));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if total_bytes > max_bytes {
-        live_bins.sort_by_key(|(mtime, _, _, _)| *mtime);
-        for (_, size, bin_path, meta_path) in live_bins {
-            if total_bytes <= max_bytes {
-                break;
-            }
-            let _ = std::fs::remove_file(&bin_path);
-            let _ = std::fs::remove_file(&meta_path);
-            total_bytes = total_bytes.saturating_sub(size);
-        }
-    }
-    total_bytes
 }
 
 const FAVICON_POS_TTL_SECS: u64 = 30 * 86_400;
@@ -1259,14 +951,13 @@ async fn fetch_favicon_candidate(url: &str, timeout_secs: u64) -> Option<(Vec<u8
     Some((bytes.to_vec(), mime))
 }
 
-async fn write_head_or_bytes_response(
+async fn write_bytes_response(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
     body: &[u8],
     extra_headers: &str,
     allowed_origin: Option<&str>,
-    is_head: bool,
 ) -> Result<()> {
     let normalized_extra = if extra_headers.is_empty() || extra_headers.ends_with("\r\n") {
         std::borrow::Cow::Borrowed(extra_headers)
@@ -1284,22 +975,9 @@ async fn write_head_or_bytes_response(
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
-    if !is_head && !body.is_empty() {
-        stream.write_all(body).await?;
-    }
+    stream.write_all(body).await?;
     stream.flush().await?;
     Ok(())
-}
-
-async fn write_bytes_response(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    body: &[u8],
-    extra_headers: &str,
-    allowed_origin: Option<&str>,
-) -> Result<()> {
-    write_head_or_bytes_response(stream, status, content_type, body, extra_headers, allowed_origin, false).await
 }
 
 async fn write_precompressed_response(
@@ -1349,145 +1027,44 @@ fn vault_asset_mime(path: &Path) -> &'static str {
     }
 }
 
-fn parse_byte_range(range_header: Option<&str>, total: u64) -> Option<(u64, u64)> {
-    let rh = range_header?.trim().strip_prefix("bytes=")?;
-    let first = rh.split(',').next()?.trim();
-    let (s_str, e_str) = first.split_once('-')?;
-    let s_trim = s_str.trim();
-    let e_trim = e_str.trim();
-    if total == 0 {
-        return None;
-    }
-    let (start, end) = if s_trim.is_empty() {
-        let suffix = e_trim.parse::<u64>().ok()?;
-        if suffix == 0 {
-            return None;
-        }
-        (total.saturating_sub(suffix), total - 1)
-    } else {
-        let start = s_trim.parse::<u64>().ok()?;
-        let end = if e_trim.is_empty() {
-            if total > MAX_OPEN_RANGE_CHUNK_BYTES {
-                (start.saturating_add(MAX_OPEN_RANGE_CHUNK_BYTES - 1)).min(total - 1)
-            } else {
-                total - 1
-            }
-        } else {
-            e_trim.parse::<u64>().ok()?.min(total - 1)
-        };
-        (start, end)
-    };
-    (start <= end && start < total).then_some((start, end))
-}
-
 async fn serve_file_with_range(
     stream: &mut TcpStream,
     path: &Path,
     content_type: &str,
     range_header: Option<&str>,
     allowed_origin: Option<&str>,
-    is_head: bool,
 ) -> Result<()> {
-    let mut file = match tokio::fs::File::open(path).await {
+    let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(_) => {
-            return write_head_or_bytes_response(
-                stream,
-                "404 Not Found",
-                "text/plain",
-                b"Not Found",
-                "",
-                allowed_origin,
-                is_head,
-            )
-            .await;
+            return write_bytes_response(stream, "404 Not Found", "text/plain", b"Not Found", "", allowed_origin).await;
         }
     };
-    let total = file.metadata().await?.len();
-    let cors_hdr = format_cors_headers(allowed_origin);
-    let (status_line, start, remaining, range_hdr_line) =
-        if let Some((start, end)) = parse_byte_range(range_header, total) {
-            let len = end - start + 1;
-            (
-                "206 Partial Content",
-                start,
-                len,
-                format!("Content-Range: bytes {start}-{end}/{total}\r\n"),
-            )
+    let total = file.metadata()?.len();
+    if let Some(rh) = range_header.and_then(|r| r.strip_prefix("bytes=")) {
+        let (s_str, e_str) = rh.split_once('-').unwrap_or((rh, ""));
+        let start = s_str.trim().parse::<u64>().unwrap_or(0);
+        let end = if e_str.trim().is_empty() && total > MAX_OPEN_RANGE_CHUNK_BYTES {
+            (start + MAX_OPEN_RANGE_CHUNK_BYTES - 1).min(total.saturating_sub(1))
         } else {
-            ("200 OK", 0, total, String::new())
+            e_str
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(total.saturating_sub(1))
+                .min(total.saturating_sub(1))
         };
-    let header = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {remaining}\r\n{cors_hdr}Accept-Ranges: bytes\r\n{range_hdr_line}Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(header.as_bytes()).await?;
-    if is_head || remaining == 0 {
-        stream.flush().await?;
-        return Ok(());
-    }
-    if start > 0 {
-        file.seek(SeekFrom::Start(start)).await?;
-    }
-    let mut buf = vec![0u8; FILE_STREAM_BUF_BYTES];
-    let mut left = remaining;
-    while left > 0 {
-        let to_read = (left as usize).min(buf.len());
-        let n = file.read(&mut buf[..to_read]).await?;
-        if n == 0 {
-            break;
+        if start <= end && start < total {
+            let len = (end - start + 1) as usize;
+            let mut buf = vec![0u8; len];
+            file.seek(SeekFrom::Start(start))?;
+            file.read_exact(&mut buf)?;
+            let extra = format!("Accept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\n");
+            return write_bytes_response(stream, "206 Partial Content", content_type, &buf, &extra, allowed_origin).await;
         }
-        if stream.write_all(&buf[..n]).await.is_err() {
-            return Ok(());
-        }
-        left -= n as u64;
     }
-    let _ = stream.flush().await;
-    Ok(())
-}
-
-enum ReadHeadOutcome {
-    Empty,
-    Ready(Vec<u8>),
-    TooLarge,
-    Timeout,
-}
-
-async fn read_http_request_head(
-    stream: &mut TcpStream,
-    max_bytes: usize,
-    timeout: std::time::Duration,
-) -> Result<ReadHeadOutcome> {
-    let mut buf = Vec::with_capacity(2048);
-    let mut tmp = [0u8; 4096];
-    let read_fut = async {
-        loop {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                return Ok::<ReadHeadOutcome, anyhow::Error>(if buf.is_empty() {
-                    ReadHeadOutcome::Empty
-                } else {
-                    ReadHeadOutcome::Ready(buf)
-                });
-            }
-            if buf.len() + n > max_bytes {
-                // Check if header terminator arrived within max_bytes before rejecting.
-                let remain = max_bytes.saturating_sub(buf.len());
-                buf.extend_from_slice(&tmp[..remain]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    return Ok(ReadHeadOutcome::Ready(buf));
-                }
-                return Ok(ReadHeadOutcome::TooLarge);
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                return Ok(ReadHeadOutcome::Ready(buf));
-            }
-        }
-    };
-    match tokio::time::timeout(timeout, read_fut).await {
-        Ok(res) => res,
-        Err(_) => Ok(ReadHeadOutcome::Timeout),
-    }
+    let mut buf = Vec::with_capacity(total.min(64 * 1024 * 1024) as usize);
+    file.read_to_end(&mut buf)?;
+    write_bytes_response(stream, "200 OK", content_type, &buf, "Accept-Ranges: bytes\r\n", allowed_origin).await
 }
 
 async fn handle_conn(
@@ -1498,43 +1075,16 @@ async fn handle_conn(
     vault_roots: Arc<Mutex<Vec<String>>>,
     data_dir: PathBuf,
 ) -> Result<()> {
-    let req_buf = match read_http_request_head(&mut stream, MAX_REQ_HEADER_BYTES, REQ_HEADER_TIMEOUT).await? {
-        ReadHeadOutcome::Empty => return Ok(()),
-        ReadHeadOutcome::TooLarge => {
-            return write_bytes_response(
-                &mut stream,
-                "431 Request Header Fields Too Large",
-                "text/plain",
-                b"Header too large",
-                "",
-                None,
-            )
-            .await;
-        }
-        ReadHeadOutcome::Timeout => {
-            let _ = write_bytes_response(
-                &mut stream,
-                "408 Request Timeout",
-                "text/plain",
-                b"Request timeout",
-                "",
-                None,
-            )
-            .await;
-            return Ok(());
-        }
-        ReadHeadOutcome::Ready(bytes) => bytes,
-    };
-    let head_len = req_buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(req_buf.len());
-    let req_str = String::from_utf8_lossy(&req_buf[..head_len]);
+    let mut req_buf = vec![0u8; 8192];
+    let n = stream.read(&mut req_buf).await?;
+    if n == 0 {
+        return Ok(());
+    }
+    let req_str = String::from_utf8_lossy(&req_buf[..n]);
     let mut lines = req_str.lines();
     let first_line = lines.next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
-    let is_head = method.eq_ignore_ascii_case("HEAD");
     let raw_target = parts.next().unwrap_or("/");
 
     let mut range_hdr: Option<String> = None;
@@ -1700,14 +1250,11 @@ async fn handle_conn(
             let start = parse_query_param(query, "start")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
-            let exact_start = parse_query_param(query, "exact")
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.0);
             let autoplay = parse_query_param(query, "autoplay").as_deref() != Some("0");
             let rate = parse_query_param(query, "rate")
                 .and_then(|s| s.parse::<f64>().ok())
                 .unwrap_or(1.0);
-            if let Some(html) = build_youtube_embed_html(&vid, start, autoplay, rate, exact_start) {
+            if let Some(html) = build_youtube_embed_html(&vid, start, autoplay, rate) {
                 return write_bytes_response(
                     &mut stream,
                     "200 OK",
@@ -1758,7 +1305,7 @@ async fn handle_conn(
                 "otf" => "font/otf",
                 _ => "font/ttf",
             };
-            return serve_file_with_range(&mut stream, p, mime, None, allowed_origin, is_head).await;
+            return serve_file_with_range(&mut stream, p, mime, None, allowed_origin).await;
         }
         return write_bytes_response(&mut stream, "404 Not Found", "text/plain", b"Font not found", "", allowed_origin).await;
     }
@@ -1772,7 +1319,7 @@ async fn handle_conn(
                 "otf" => "font/otf",
                 _ => "font/ttf",
             };
-            return serve_file_with_range(&mut stream, &p, mime, None, allowed_origin, is_head).await;
+            return serve_file_with_range(&mut stream, &p, mime, None, allowed_origin).await;
         }
         return write_bytes_response(&mut stream, "404 Not Found", "text/plain", b"Font not found", "", allowed_origin).await;
     }
@@ -1848,7 +1395,7 @@ async fn handle_conn(
         if let Some(cp) = cover_path {
             let p = Path::new(&cp);
             let mime = if cp.ends_with(".png") { "image/png" } else if cp.ends_with(".webp") { "image/webp" } else { "image/jpeg" };
-            return serve_file_with_range(&mut stream, p, mime, None, allowed_origin, is_head).await;
+            return serve_file_with_range(&mut stream, p, mime, None, allowed_origin).await;
         }
         return write_bytes_response(&mut stream, "404 Not Found", "text/plain", b"No cover", "", allowed_origin).await;
     }
@@ -2024,7 +1571,7 @@ async fn handle_conn(
                 "txt" | "md" => "text/plain; charset=utf-8",
                 _ => "application/octet-stream",
             };
-            return serve_file_with_range(&mut stream, Path::new(&book.file_path), mime, range_hdr.as_deref(), allowed_origin, is_head).await;
+            return serve_file_with_range(&mut stream, Path::new(&book.file_path), mime, range_hdr.as_deref(), allowed_origin).await;
         }
         return write_bytes_response(&mut stream, "404 Not Found", "text/plain", b"Book not found", "", allowed_origin).await;
     }
@@ -2048,7 +1595,7 @@ async fn handle_conn(
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
             let mime = crate::book_read_along::supported_audio_ext(ext)
                 .unwrap_or("application/octet-stream");
-            return serve_file_with_range(&mut stream, p, mime, range_hdr.as_deref(), allowed_origin, is_head).await;
+            return serve_file_with_range(&mut stream, p, mime, range_hdr.as_deref(), allowed_origin).await;
         }
         return write_bytes_response(&mut stream, "404 Not Found", "text/plain", b"Audio not found", "", allowed_origin).await;
     }
@@ -2077,15 +1624,17 @@ async fn handle_conn(
             return write_bytes_response(&mut stream, "403 Forbidden", "text/plain", b"Path outside mounted vaults", "", allowed_origin).await;
         }
         let mime = vault_asset_mime(&canon_file);
-        return serve_file_with_range(
-            &mut stream,
-            &canon_file,
-            mime,
-            range_hdr.as_deref(),
-            allowed_origin,
-            is_head,
-        )
-        .await;
+        if method.eq_ignore_ascii_case("HEAD") {
+            let total = std::fs::metadata(&canon_file).map(|m| m.len()).unwrap_or(0);
+            let cors_hdr = format_cors_headers(allowed_origin);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {total}\r\n{cors_hdr}Accept-Ranges: bytes\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(header.as_bytes()).await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+        return serve_file_with_range(&mut stream, &canon_file, mime, range_hdr.as_deref(), allowed_origin).await;
     }
 
     if path_only == "/media-proxy" || path_only.starts_with("/media-proxy/") {
@@ -2327,66 +1876,37 @@ async fn handle_conn(
             }
             FaviconCacheEntry::Expired => {}
         }
-        let flight_key = format!("{}|{host}", cache_dir.display());
-        let fetched = FAVICON_FLIGHTS
-            .run(flight_key, || {
-                let cache_dir = cache_dir.clone();
-                let host = host.clone();
-                async move {
-                    match read_favicon_cache(&cache_dir, &host) {
-                        FaviconCacheEntry::Hit(bytes, ct) => return Some((bytes, ct)),
-                        FaviconCacheEntry::Miss => return None,
-                        FaviconCacheEntry::Expired => {}
-                    }
-                    let direct_url = format!("https://{host}/favicon.ico");
-                    let hit = match fetch_favicon_candidate(&direct_url, 4).await {
-                        Some(h) => Some(h),
-                        None => {
-                            let s2_url = format!(
-                                "https://www.google.com/s2/favicons?domain={}&sz=64",
-                                urlencoding::encode(&host)
-                            );
-                            match fetch_favicon_candidate(&s2_url, 6).await {
-                                Some(h) => Some(h),
-                                None => {
-                                    let ddg_url = format!(
-                                        "https://icons.duckduckgo.com/ip3/{}.ico",
-                                        urlencoding::encode(&host)
-                                    );
-                                    fetch_favicon_candidate(&ddg_url, 5).await
-                                }
-                            }
-                        }
-                    };
-                    if let Some((ref bytes, ref mime)) = hit {
-                        write_favicon_cache_hit(&cache_dir, &host, bytes, mime);
-                    } else {
-                        write_favicon_cache_miss(&cache_dir, &host);
-                    }
-                    hit
-                }
-            })
-            .await;
+        let direct_url = format!("https://{host}/favicon.ico");
+        let fetched = match fetch_favicon_candidate(&direct_url, 4).await {
+            Some(hit) => Some(hit),
+            None => {
+                let s2_url = format!(
+                    "https://www.google.com/s2/favicons?domain={}&sz=64",
+                    urlencoding::encode(&host)
+                );
+                fetch_favicon_candidate(&s2_url, 6).await
+            }
+        };
         if let Some((bytes, mime)) = fetched {
-            return write_head_or_bytes_response(
+            write_favicon_cache_hit(&cache_dir, &host, &bytes, &mime);
+            return write_bytes_response(
                 &mut stream,
                 "200 OK",
                 &mime,
                 &bytes,
                 "Cache-Control: public, max-age=2592000\r\n",
                 allowed_origin,
-                is_head,
             )
             .await;
         }
-        return write_head_or_bytes_response(
+        write_favicon_cache_miss(&cache_dir, &host);
+        return write_bytes_response(
             &mut stream,
             "404 Not Found",
             "text/plain",
             b"Favicon not found",
             "Cache-Control: public, max-age=86400\r\n",
             allowed_origin,
-            is_head,
         )
         .await;
     }
@@ -2423,109 +1943,43 @@ async fn handle_conn(
         let Some((dyn_referer, http)) = proxy_connection(&book_db, &target_url, false).await else {
             return write_bytes_response(&mut stream, "403 Forbidden", "text/plain", b"Host not allowed", "", allowed_origin).await;
         };
-        let cache_dir = img_proxy_cache_dir(&data_dir);
-        let cache_key = crate::book_db::sha256_bytes(target_url.as_bytes());
-        let neg_mem_key = format!("{}|{cache_key}", cache_dir.display());
-        match read_img_proxy_cache(&cache_dir, &cache_key, &neg_mem_key) {
-            FaviconCacheEntry::Hit(bytes, mime) => {
-                return write_head_or_bytes_response(
-                    &mut stream,
-                    "200 OK",
-                    &mime,
-                    &bytes,
-                    "Cache-Control: private, max-age=604800\r\n",
-                    allowed_origin,
-                    is_head,
-                )
-                .await;
-            }
-            FaviconCacheEntry::Miss => {
-                return write_head_or_bytes_response(
-                    &mut stream,
-                    "502 Bad Gateway",
-                    "text/plain",
-                    b"Upstream image error",
-                    "Cache-Control: private, max-age=300\r\n",
-                    allowed_origin,
-                    is_head,
-                )
-                .await;
-            }
-            FaviconCacheEntry::Expired => {}
-        }
-        let fetched = IMG_PROXY_FLIGHTS
-            .run(neg_mem_key.clone(), || {
-                let cache_dir = cache_dir.clone();
-                let cache_key = cache_key.clone();
-                let neg_mem_key = neg_mem_key.clone();
-                let target_url = target_url.clone();
-                async move {
-                    match read_img_proxy_cache(&cache_dir, &cache_key, &neg_mem_key) {
-                        FaviconCacheEntry::Hit(bytes, mime) => return Some((bytes, mime)),
-                        FaviconCacheEntry::Miss => return None,
-                        FaviconCacheEntry::Expired => {}
+        let referer = dyn_referer.as_str();
+        let origin = referer.trim_end_matches('/');
+        let req = http
+            .get(&target_url)
+            .header("User-Agent", MAC_SAFARI_UA)
+            .header("Referer", referer)
+            .header("Origin", origin)
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let mime = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("image/jpeg")
+                    .to_string();
+                match crate::book_source::transport::read_limited(resp, 8 * 1024 * 1024).await {
+                    Ok(bytes) => {
+                        return write_bytes_response(
+                            &mut stream,
+                            "200 OK",
+                            &mime,
+                            &bytes,
+                            "Cache-Control: private, max-age=86400\r\n",
+                         allowed_origin)
+                        .await;
                     }
-                    let referer = dyn_referer.as_str();
-                    let origin = referer.trim_end_matches('/');
-                    let req = http
-                        .get(&target_url)
-                        .header("User-Agent", MAC_SAFARI_UA)
-                        .header("Referer", referer)
-                        .header("Origin", origin)
-                        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-                        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
-                    if let Ok(resp) = req.send().await {
-                        if resp.status().is_success() {
-                            let mime = resp
-                                .headers()
-                                .get(reqwest::header::CONTENT_TYPE)
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("image/jpeg")
-                                .to_string();
-                            if let Ok(bytes) =
-                                crate::book_source::transport::read_limited(resp, IMG_PROXY_MAX_ENTRY_BYTES)
-                                    .await
-                            {
-                                if !bytes.is_empty() {
-                                    write_img_proxy_cache_hit(
-                                        &cache_dir,
-                                        &cache_key,
-                                        &neg_mem_key,
-                                        &bytes,
-                                        &mime,
-                                    );
-                                    return Some((bytes, mime));
-                                }
-                            }
-                        }
+                    _ => {
+                        return write_bytes_response(&mut stream, "502 Bad Gateway", "text/plain", b"Image too large or unreadable", "", allowed_origin).await;
                     }
-                    write_img_proxy_cache_miss(&cache_dir, &cache_key, &neg_mem_key);
-                    None
                 }
-            })
-            .await;
-        if let Some((bytes, mime)) = fetched {
-            return write_head_or_bytes_response(
-                &mut stream,
-                "200 OK",
-                &mime,
-                &bytes,
-                "Cache-Control: private, max-age=604800\r\n",
-                allowed_origin,
-                is_head,
-            )
-            .await;
+            }
+            _ => {
+                return write_bytes_response(&mut stream, "502 Bad Gateway", "text/plain", b"Upstream image error", "", allowed_origin).await;
+            }
         }
-        return write_head_or_bytes_response(
-            &mut stream,
-            "502 Bad Gateway",
-            "text/plain",
-            b"Upstream image error",
-            "Cache-Control: private, max-age=300\r\n",
-            allowed_origin,
-            is_head,
-        )
-        .await;
     }
 
     if path_only == "/plugin-asset" {
@@ -2641,7 +2095,7 @@ async fn handle_conn(
             let hash = crate::rss_api::sha256_short(&article_id);
             let p = data_dir.join("archives").join(format!("{hash}.html"));
             if p.is_file() {
-                return serve_file_with_range(&mut stream, &p, "text/html; charset=utf-8", None, allowed_origin, is_head).await;
+                return serve_file_with_range(&mut stream, &p, "text/html; charset=utf-8", None, allowed_origin).await;
             }
         }
         return write_bytes_response(&mut stream, "404 Not Found", "text/plain", b"Archive not found", "", allowed_origin).await;
@@ -2756,9 +2210,9 @@ mod tests {
 
     #[test]
     fn youtube_embed_html_validates_id_and_enforces_referrer_policy() {
-        assert!(build_youtube_embed_html("bad", 0, true, 1.0, None).is_none());
-        assert!(build_youtube_embed_html("dQw4w9WgXc;", 0, true, 1.0, None).is_none());
-        let html = build_youtube_embed_html("dQw4w9WgXcQ", 42, true, 1.5, Some(42.375)).expect("valid id");
+        assert!(build_youtube_embed_html("bad", 0, true, 1.0).is_none());
+        assert!(build_youtube_embed_html("dQw4w9WgXc;", 0, true, 1.0).is_none());
+        let html = build_youtube_embed_html("dQw4w9WgXcQ", 42, true, 1.5).expect("valid id");
         assert!(html.contains(r#"<meta name="referrer" content="strict-origin-when-cross-origin" />"#));
         assert!(html.contains(r#"iframe.referrerPolicy = "strict-origin-when-cross-origin";"#));
         assert!(html.contains("https://www.youtube-nocookie.com"));
@@ -2767,22 +2221,11 @@ mod tests {
         assert!(html.contains(r#"id="yt-shield""#));
         assert!(html.contains("surface-click"));
         assert!(html.contains("START_SEC = 42"));
-        assert!(html.contains("EXACT_START = 42.375"));
         assert!(html.contains("RATE = 1.5"));
-        assert!(html.contains("if (!window.YT || !window.YT.Player)"));
-        assert!(html.contains("player.getPlayerState() !== 1"));
-        assert!(html.contains("}, 90);"));
-        assert!(html.contains("Math.abs(EXACT_START - Math.floor(START_SEC)) >= 0.05"));
-        assert!(html.contains("player.seekTo(EXACT_START, true);"));
-        assert!(html.contains("setTimeout(mountPlayer, 0);"));
-
-        let html_no_exact = build_youtube_embed_html("dQw4w9WgXcQ", 0, false, 1.0, None).expect("valid id");
-        assert!(html_no_exact.contains("EXACT_START = null"));
     }
 
     #[test]
     fn embedded_joka_bundle_decompresses_and_retains_offline_wenkai_fallback() {
-        use std::io::Read as _;
         let mut decoder = flate2::read::GzDecoder::new(JOKA_JS_GZ);
         let mut js = String::new();
         decoder.read_to_string(&mut js).expect("valid gzipped sip-joka.js.gz");
@@ -3215,184 +2658,5 @@ mod tests {
         let short = favicon_cache_key(host);
         assert!(!dir.path().join(format!("{short}.miss")).exists());
         assert!(!dir.path().join(format!("{short}.tmp")).exists());
-    }
-
-    #[test]
-    fn serve_file_with_range_streams_multi_chunk_range_and_head() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("sample.pdf");
-        let payload: Vec<u8> = (0..(FILE_STREAM_BUF_BYTES * 3 + 1234))
-            .map(|i| (i % 251) as u8)
-            .collect();
-        std::fs::write(&file, &payload).unwrap();
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let start = FILE_STREAM_BUF_BYTES - 7;
-        let end = FILE_STREAM_BUF_BYTES * 2 + 500;
-        let (head_resp, range_raw, full_raw) = rt.block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-
-            async fn call(
-                listener: &TcpListener,
-                addr: std::net::SocketAddr,
-                file: &Path,
-                range: Option<&str>,
-                is_head: bool,
-            ) -> Vec<u8> {
-                let mut client = TcpStream::connect(addr).await.unwrap();
-                let (mut server, _) = listener.accept().await.unwrap();
-                let fp = file.to_path_buf();
-                let rh = range.map(str::to_string);
-                let task = tokio::spawn(async move {
-                    serve_file_with_range(&mut server, &fp, "application/pdf", rh.as_deref(), None, is_head)
-                        .await
-                        .unwrap();
-                });
-                let mut out = Vec::new();
-                client.read_to_end(&mut out).await.unwrap();
-                task.await.unwrap();
-                out
-            }
-
-            let h = call(&listener, addr, &file, None, true).await;
-            let r_hdr = format!("bytes={start}-{end}");
-            let r = call(&listener, addr, &file, Some(&r_hdr), false).await;
-            let f = call(&listener, addr, &file, None, false).await;
-            (String::from_utf8_lossy(&h).into_owned(), r, f)
-        });
-
-        assert!(head_resp.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(head_resp.contains(&format!("Content-Length: {}\r\n", payload.len())));
-        assert!(head_resp.ends_with("\r\n\r\n"));
-
-        let r_sep = range_raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        let r_head = String::from_utf8_lossy(&range_raw[..r_sep]);
-        assert!(r_head.starts_with("HTTP/1.1 206 Partial Content\r\n"));
-        assert!(r_head.contains(&format!("Content-Range: bytes {start}-{end}/{}", payload.len())));
-        assert_eq!(&range_raw[r_sep + 4..], &payload[start..=end]);
-
-        let f_sep = full_raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        assert_eq!(&full_raw[f_sep + 4..], &payload[..]);
-    }
-
-    #[test]
-    fn img_proxy_disk_cache_negative_cache_and_pruning() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache_dir = img_proxy_cache_dir(dir.path());
-        let k1 = crate::book_db::sha256_bytes(b"https://pbs.twimg.com/media/1.jpg");
-        let k2 = crate::book_db::sha256_bytes(b"https://pbs.twimg.com/media/2.jpg");
-        let k3 = crate::book_db::sha256_bytes(b"https://pbs.twimg.com/media/fail.jpg");
-
-        let nk1 = format!("{}|{k1}", cache_dir.display());
-        let nk2 = format!("{}|{k2}", cache_dir.display());
-        let nk3 = format!("{}|{k3}", cache_dir.display());
-
-        let b1 = vec![0xFFu8; 600];
-        let b2 = vec![0xEEu8; 600];
-        write_img_proxy_cache_hit(&cache_dir, &k1, &nk1, &b1, "image/jpeg; charset=binary");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        write_img_proxy_cache_hit(&cache_dir, &k2, &nk2, &b2, "image/png");
-
-        match read_img_proxy_cache(&cache_dir, &k1, &nk1) {
-            FaviconCacheEntry::Hit(bytes, mime) => {
-                assert_eq!(bytes, b1);
-                assert_eq!(mime, "image/jpeg");
-            }
-            _ => panic!("expected k1 cache hit"),
-        }
-
-        // Negative cache round-trip
-        write_img_proxy_cache_miss(&cache_dir, &k3, &nk3);
-        assert!(matches!(
-            read_img_proxy_cache(&cache_dir, &k3, &nk3),
-            FaviconCacheEntry::Miss
-        ));
-
-        // Prune with 700-byte cap evicts oldest (k1) while keeping newer (k2).
-        let remaining = prune_img_proxy_cache_with_limit(&cache_dir, 700);
-        assert!(remaining <= 700);
-        assert!(!cache_dir.join(format!("{k1}.bin")).exists());
-        assert!(!cache_dir.join(format!("{k1}.meta")).exists());
-        assert!(cache_dir.join(format!("{k2}.bin")).exists());
-    }
-
-    #[test]
-    fn read_http_request_head_handles_fragmented_oversized_and_timeout() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-
-            // 1. Fragmented request across two writes succeeds.
-            let mut c1 = TcpStream::connect(addr).await.unwrap();
-            let (mut s1, _) = listener.accept().await.unwrap();
-            let writer = tokio::spawn(async move {
-                c1.write_all(b"GET /engine/index.html HTTP/1.1\r\n").await.unwrap();
-                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-                c1.write_all(b"Host: 127.0.0.1\r\n\r\n").await.unwrap();
-            });
-            match read_http_request_head(&mut s1, 1024, std::time::Duration::from_secs(2))
-                .await
-                .unwrap()
-            {
-                ReadHeadOutcome::Ready(bytes) => {
-                    let s = String::from_utf8_lossy(&bytes);
-                    assert!(s.contains("Host: 127.0.0.1"));
-                }
-                _ => panic!("expected Ready"),
-            }
-            writer.await.unwrap();
-
-            // 2. Oversized header without terminator rejected cleanly.
-            let mut c2 = TcpStream::connect(addr).await.unwrap();
-            let (mut s2, _) = listener.accept().await.unwrap();
-            let big = vec![b'A'; 2048];
-            let writer2 = tokio::spawn(async move {
-                let _ = c2.write_all(&big).await;
-            });
-            let out2 = read_http_request_head(&mut s2, 512, std::time::Duration::from_secs(2))
-                .await
-                .unwrap();
-            assert!(matches!(out2, ReadHeadOutcome::TooLarge));
-            let _ = writer2.await;
-
-            // 3. Stalled client times out.
-            let _c3 = TcpStream::connect(addr).await.unwrap();
-            let (mut s3, _) = listener.accept().await.unwrap();
-            let out3 = read_http_request_head(&mut s3, 1024, std::time::Duration::from_millis(60))
-                .await
-                .unwrap();
-            assert!(matches!(out3, ReadHeadOutcome::Timeout));
-        });
-    }
-
-    #[test]
-    fn singleflight_deduplicates_concurrent_requests() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let sf = Arc::new(Singleflight::<CachedBinaryResult>::new());
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let results = rt.block_on(async {
-            let mut tasks = Vec::new();
-            for _ in 0..6 {
-                let sf = Arc::clone(&sf);
-                let calls = Arc::clone(&calls);
-                tasks.push(tokio::spawn(async move {
-                    sf.run("same-key".into(), || async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                        let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                        Some((vec![n as u8], "image/png".into()))
-                    })
-                    .await
-                }));
-            }
-            let mut out = Vec::new();
-            for t in tasks {
-                out.push(t.await.unwrap());
-            }
-            out
-        });
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(results.iter().all(|r| r.as_ref().unwrap().0 == vec![1]));
     }
 }

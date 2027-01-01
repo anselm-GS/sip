@@ -164,123 +164,31 @@ pub struct SipState {
 }
 
 const MAX_PREVIEW_ARTICLES: usize = 512;
-const MAX_PREVIEW_BYTES: usize = 24 * 1024 * 1024;
-const STREAM_STALE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-
-static STREAM_TOUCHED_AT: once_cell::sync::Lazy<
-    Mutex<HashMap<(usize, String), std::time::Instant>>,
-> = once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
-
-fn touch_stream_key(streams: &Arc<Mutex<HashMap<String, String>>>, key: &str) {
-    let ptr = Arc::as_ptr(streams) as usize;
-    STREAM_TOUCHED_AT
-        .lock()
-        .insert((ptr, key.to_string()), std::time::Instant::now());
-}
-
-fn forget_stream_key(streams: &Arc<Mutex<HashMap<String, String>>>, key: &str) {
-    let ptr = Arc::as_ptr(streams) as usize;
-    STREAM_TOUCHED_AT.lock().remove(&(ptr, key.to_string()));
-}
-
-fn sweep_stale_streams(
-    streams: &Arc<Mutex<HashMap<String, String>>>,
-    statuses: &Arc<Mutex<HashMap<String, String>>>,
-) {
-    let ptr = Arc::as_ptr(streams) as usize;
-    let now = std::time::Instant::now();
-    let stale_keys: Vec<String> = {
-        let mut touched = STREAM_TOUCHED_AT.lock();
-        let mut expired = Vec::new();
-        touched.retain(|(p, k), at| {
-            if *p == ptr && now.duration_since(*at) >= STREAM_STALE_TTL {
-                expired.push(k.clone());
-                false
-            } else {
-                true
-            }
-        });
-        expired
-    };
-    if !stale_keys.is_empty() {
-        let mut sm = streams.lock();
-        let mut stm = statuses.lock();
-        for k in stale_keys {
-            sm.remove(&k);
-            stm.remove(&k);
-        }
-    }
-}
-
-fn estimate_article_bytes(a: &RssArticle) -> usize {
-    let opt = |o: &Option<String>| o.as_ref().map_or(0, String::len);
-    a.id.len()
-        + a.source_id.len()
-        + a.source_name.len()
-        + a.origin.len()
-        + a.title.len()
-        + opt(&a.title_zh)
-        + a.summary.len()
-        + a.link.len()
-        + opt(&a.image)
-        + opt(&a.audio_url)
-        + opt(&a.video_url)
-        + opt(&a.published)
-        + opt(&a.content_html)
-        + opt(&a.rewrite_title)
-        + opt(&a.rewrite_body)
-        + opt(&a.translation_md)
-        + opt(&a.local_path)
-        + a.labels.iter().map(String::len).sum::<usize>()
-        + opt(&a.doc_note)
-        + a.triage_status.len()
-        + opt(&a.social_meta_json)
-}
-
-fn cache_preview_article_with_limits(
-    map: &Mutex<HashMap<String, RssArticle>>,
-    order: &Mutex<VecDeque<String>>,
-    article: RssArticle,
-    max_articles: usize,
-    max_bytes: usize,
-) {
-    let id = article.id.trim().to_string();
-    if id.is_empty() {
-        return;
-    }
-    let incoming_bytes = estimate_article_bytes(&article);
-    let mut m = map.lock();
-    let mut q = order.lock();
-    if incoming_bytes > max_bytes {
-        if m.remove(&id).is_some() {
-            q.retain(|k| k != &id);
-        }
-        return;
-    }
-    let existed = m.contains_key(&id);
-    m.insert(id.clone(), article);
-    if existed {
-        q.retain(|k| k != &id);
-    }
-    q.push_back(id);
-    let mut total_bytes: usize = m.values().map(estimate_article_bytes).sum();
-    while m.len() > max_articles || total_bytes > max_bytes {
-        if let Some(oldest) = q.pop_front() {
-            if let Some(removed) = m.remove(&oldest) {
-                total_bytes = total_bytes.saturating_sub(estimate_article_bytes(&removed));
-            }
-        } else {
-            break;
-        }
-    }
-}
 
 fn cache_preview_article_in(
     map: &Mutex<HashMap<String, RssArticle>>,
     order: &Mutex<VecDeque<String>>,
     article: RssArticle,
 ) {
-    cache_preview_article_with_limits(map, order, article, MAX_PREVIEW_ARTICLES, MAX_PREVIEW_BYTES);
+    let id = article.id.trim().to_string();
+    if id.is_empty() {
+        return;
+    }
+    let mut m = map.lock();
+    let mut q = order.lock();
+    let existed = m.contains_key(&id);
+    m.insert(id.clone(), article);
+    if existed {
+        q.retain(|k| k != &id);
+    }
+    q.push_back(id);
+    while m.len() > MAX_PREVIEW_ARTICLES {
+        if let Some(oldest) = q.pop_front() {
+            m.remove(&oldest);
+        } else {
+            break;
+        }
+    }
 }
 
 fn should_upgrade_preview_article(existing: &RssArticle, incoming: &RssArticle) -> bool {
@@ -636,16 +544,13 @@ impl SipState {
     pub fn clear_stream(&self, key: &str) {
         self.streams.lock().remove(key);
         self.stream_statuses.lock().remove(key);
-        forget_stream_key(&self.streams, key);
     }
 
     pub fn stream_sink(&self, stream_key: Option<&str>) -> LlmStreamSink {
-        sweep_stale_streams(&self.streams, &self.stream_statuses);
         let key = stream_key.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         if let Some(ref k) = key {
             self.streams.lock().insert(k.clone(), String::new());
             self.stream_statuses.lock().remove(k);
-            touch_stream_key(&self.streams, k);
         }
         LlmStreamSink {
             streams: Arc::clone(&self.streams),
@@ -662,11 +567,9 @@ impl SipState {
         stream_key: Option<&str>,
         separator_if_non_empty: Option<&str>,
     ) -> LlmStreamSink {
-        sweep_stale_streams(&self.streams, &self.stream_statuses);
         let key = stream_key.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         if let Some(ref k) = key {
             self.streams.lock().entry(k.clone()).or_default();
-            touch_stream_key(&self.streams, k);
         }
         let sep = separator_if_non_empty
             .filter(|s| !s.is_empty())
@@ -875,7 +778,7 @@ impl SipState {
 
     /// Resolves an article from local SQLite first, falling back to the bounded preview cache.
     pub fn resolve_article(&self, id: &str) -> Result<Option<RssArticle>> {
-        if let Some(art) = self.rss_read().get_article(id)? {
+        if let Some(art) = self.rss_db.lock().get_article(id)? {
             return Ok(Some(art));
         }
         Ok(self.get_preview_article(id))
@@ -887,7 +790,7 @@ impl SipState {
         id: &str,
         fallback: Option<RssArticle>,
     ) -> Result<Option<RssArticle>> {
-        if let Some(art) = self.rss_read().get_article(id)? {
+        if let Some(art) = self.rss_db.lock().get_article(id)? {
             return Ok(Some(art));
         }
         if let Some(mut cached) = self.get_preview_article(id) {
@@ -1224,25 +1127,11 @@ pub struct LlmStreamSink {
     pending_separator: Arc<Mutex<Option<String>>>,
 }
 
-impl Drop for LlmStreamSink {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            if let Some(ref key) = self.key {
-                self.streams.lock().remove(key);
-                self.statuses.lock().remove(key);
-                forget_stream_key(&self.streams, key);
-            }
-        }
-        sweep_stale_streams(&self.streams, &self.statuses);
-    }
-}
-
 impl ProgressSink for LlmStreamSink {
     fn emit(&self, event: ProgressEvent) {
         let Some(ref key) = self.key else {
             return;
         };
-        touch_stream_key(&self.streams, key);
         match event {
             ProgressEvent::LlmDelta { delta, .. } if !delta.is_empty() => {
                 self.statuses.lock().remove(key);
@@ -1792,40 +1681,5 @@ mod tests {
             }
             assert!(dir.starts_with(std::env::temp_dir()));
         }
-    }
-
-    #[test]
-    fn preview_cache_evicts_oldest_when_byte_budget_exceeded() {
-        let map = Mutex::new(HashMap::new());
-        let order = Mutex::new(VecDeque::new());
-
-        let mut a1 = sample_article("a1");
-        a1.content_html = Some("x".repeat(600));
-        let mut a2 = sample_article("a2");
-        a2.content_html = Some("y".repeat(600));
-        let mut a3 = sample_article("a3");
-        a3.content_html = Some("z".repeat(600));
-
-        let single_sz = estimate_article_bytes(&a1);
-        let budget = single_sz * 2 + 100;
-
-        cache_preview_article_with_limits(&map, &order, a1, 100, budget);
-        cache_preview_article_with_limits(&map, &order, a2, 100, budget);
-        assert_eq!(map.lock().len(), 2);
-
-        // Inserting a3 forces eviction of oldest (a1) under the byte budget even though count << max_articles
-        cache_preview_article_with_limits(&map, &order, a3, 100, budget);
-        let m = map.lock();
-        assert_eq!(m.len(), 2);
-        assert!(!m.contains_key("a1"));
-        assert!(m.contains_key("a2"));
-        assert!(m.contains_key("a3"));
-        drop(m);
-
-        // A single oversized article is not retained
-        let mut huge = sample_article("huge");
-        huge.content_html = Some("w".repeat(budget + 10));
-        cache_preview_article_with_limits(&map, &order, huge, 100, budget);
-        assert!(!map.lock().contains_key("huge"));
     }
 }

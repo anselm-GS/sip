@@ -52,50 +52,8 @@ impl Version {
     }
 }
 
-/// 标题快照指纹：播放进度写入不会改动这些字段，避免进度落盘导致全量重建标题缓存。
-#[derive(PartialEq, Eq)]
-struct TitleSignature {
-    episode_count: i64,
-    episode_max_rowid: i64,
-    episode_title_sum: i64,
-    show_count: i64,
-    show_title_sum: i64,
-    show_max_updated: i64,
-    title_blob_count: i64,
-    tr_cache_count: i64,
-}
-
-impl TitleSignature {
-    fn read(conn: &Connection) -> Result<Self> {
-        let mut stmt = conn.prepare_cached(
-            "SELECT
-                (SELECT COUNT(*) FROM episodes),
-                (SELECT COALESCE(MAX(rowid), 0) FROM episodes),
-                (SELECT COALESCE(SUM(length(COALESCE(user_title, '')) + length(title)), 0) FROM episodes),
-                (SELECT COUNT(*) FROM shows),
-                (SELECT COALESCE(SUM(length(title)), 0) FROM shows),
-                (SELECT COALESCE(MAX(updated_at), 0) FROM shows),
-                (SELECT COUNT(*) FROM blobs WHERE kind IN ('title-zh', 'single-author', 'show-json')),
-                (SELECT COUNT(*) FROM tr_cache)",
-        )?;
-        stmt.query_row([], |r| {
-            Ok(Self {
-                episode_count: r.get(0)?,
-                episode_max_rowid: r.get(1)?,
-                episode_title_sum: r.get(2)?,
-                show_count: r.get(3)?,
-                show_title_sum: r.get(4)?,
-                show_max_updated: r.get(5)?,
-                title_blob_count: r.get(6)?,
-                tr_cache_count: r.get(7)?,
-            })
-        })
-    }
-}
-
 struct Snapshot {
     version: Version,
-    sig: TitleSignature,
     rows: Arc<Vec<MediaTitle>>,
 }
 
@@ -115,12 +73,6 @@ impl MediaTitles {
         {
             return Ok(Arc::clone(&snapshot.rows));
         }
-        // 版本号变动可能仅来自播放进度更新；仅当标题相关指纹变化时才全量重建快照。
-        let sig = TitleSignature::read(conn)?;
-        if let Some(snapshot) = cache.as_mut().filter(|snapshot| snapshot.sig == sig) {
-            snapshot.version = version;
-            return Ok(Arc::clone(&snapshot.rows));
-        }
         *cache = None;
         let rows = Arc::new(read_titles(conn)?);
         let bytes = rows.capacity() * size_of::<MediaTitle>()
@@ -129,7 +81,6 @@ impl MediaTitles {
         if bytes <= MAX_SNAPSHOT_BYTES && Version::read(conn)? == version {
             *cache = Some(Snapshot {
                 version,
-                sig,
                 rows: Arc::clone(&rows),
             });
         }

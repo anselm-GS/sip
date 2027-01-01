@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Pure regex/Intl.Segmenter text processing helpers with zero runtime dependencies (module-scoped ZH_WORD_SEGMENTER).
+ * [INPUT]: Pure regex/Intl.Segmenter text processing helpers with zero runtime dependencies.
  * [OUTPUT]: exports isCjk, tidyLine, wordEnds, splitCjk, sentences, pairBySentence.
  * [POS]: Core CJK word-boundary line wrapping and subtitle punctuation rules shared by subtitlePieces.ts.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -47,18 +47,17 @@ const NUMERAL_END = /[0-9一二三四五六七八九十百千万两几第]$/u;
 const MEASURE_START = /^[名个家位种次年月天岁倍分秒层条件只张本元块]/u;
 const LEADS_ON = /(在|把|被|对|给|和|跟|与|从|向|往|让|为|是|的|个|这|那|一)$/u;
 
-const ZH_WORD_SEGMENTER =
-  typeof Intl !== "undefined" && "Segmenter" in Intl
-    ? new Intl.Segmenter("zh", { granularity: "word" })
-    : null;
-
 /** Code-point offsets (into `[...text]`) where a word ends. */
 export function wordEnds(text: string): Set<number> {
   const chars = [...text];
-  if (!ZH_WORD_SEGMENTER) return new Set(chars.map((_, i) => i + 1));
+  const seg =
+    typeof Intl !== "undefined" && "Segmenter" in Intl
+      ? new Intl.Segmenter("zh", { granularity: "word" })
+      : null;
+  if (!seg) return new Set(chars.map((_, i) => i + 1));
   const ends = new Set<number>();
   let at = 0;
-  for (const s of ZH_WORD_SEGMENTER.segment(text)) {
+  for (const s of seg.segment(text)) {
     at += [...s.segment].length;
     ends.add(at);
   }

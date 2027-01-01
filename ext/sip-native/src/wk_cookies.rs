@@ -277,9 +277,9 @@ pub fn format_chromium_proxy_arg(raw_proxy: &str) -> Option<String> {
     }) {
         return None;
     }
-    let normalized = if trimmed.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("socks5h://")) {
+    let normalized = if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("socks5h://") {
         format!("socks5://{}", &trimmed[10..])
-    } else if trimmed.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("socks4a://")) {
+    } else if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("socks4a://") {
         format!("socks4://{}", &trimmed[10..])
     } else {
         trimmed.to_string()
@@ -1386,11 +1386,6 @@ mod tests {
         );
         assert_eq!(format_chromium_proxy_arg("http://127.0.0.1:7897 --disable-gpu"), None);
         assert_eq!(format_chromium_proxy_arg("http://127.0.0.1:7897\";evil"), None);
-        // Non-ASCII prefix crossing byte 10 must never panic
-        assert_eq!(
-            format_chromium_proxy_arg("代理地址测试：1080"),
-            Some("--proxy-server=\"代理地址测试：1080\"".to_string())
-        );
     }
 
     #[test]

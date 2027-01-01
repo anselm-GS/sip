@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on splitCjk from ./subtitleText and TranscriptSegment/WordTiming from ../types
- * [OUTPUT]: exports pieces, pieceAt, timedPieces, wrapCjkLines (LRU cached), segmentProgress (zero-weight punctuation), isLiveGap, isUpcomingOrLiveError
+ * [OUTPUT]: exports pieces, pieceAt, timedPieces, wrapCjkLines, segmentProgress, isLiveGap, isUpcomingOrLiveError
  * [POS]: Subtitle piece chunking, word-level timing progression, balanced Chinese wrapping, and live-gap/premiere detection for MediaWorkspace and ShadowingBar
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -72,49 +72,23 @@ function split(text: string, cjk: boolean): string[] {
   return out.length ? out : [text];
 }
 
-const WRAP_CACHE_MAX = 256;
-const wrapCache = new Map<string, { lines: string[]; compact: boolean }>();
-
-/** Balanced 1- or 2-line display wrapping for Chinese video overlay subtitles (LRU cached). */
+/** Balanced 1- or 2-line display wrapping for Chinese video overlay subtitles. */
 export function wrapCjkLines(
   text: string,
   maxPerLine = 16
 ): { lines: string[]; compact: boolean } {
   const clean = text.replace(/\s+/g, " ").trim();
-  if (!clean) return { lines: [], compact: false };
-  const key = `${maxPerLine}|${clean}`;
-  const cached = wrapCache.get(key);
-  if (cached) {
-    wrapCache.delete(key);
-    wrapCache.set(key, cached);
-    return cached;
-  }
   const len = [...clean].length;
-  let res: { lines: string[]; compact: boolean };
-  if (len <= maxPerLine) {
-    res = { lines: [clean], compact: false };
-  } else {
-    const limit = len <= maxPerLine * 2 ? maxPerLine : Math.ceil(len / 2);
-    const raw = splitCjk(clean, limit).map((s) => s.trim()).filter(Boolean);
-    if (raw.length <= 2) {
-      res = { lines: raw, compact: len > maxPerLine * 2 };
-    } else {
-      const mid = Math.ceil(raw.length / 2);
-      res = {
-        lines: [raw.slice(0, mid).join(""), raw.slice(mid).join("")],
-        compact: true,
-      };
-    }
-  }
-  wrapCache.set(key, res);
-  if (wrapCache.size > WRAP_CACHE_MAX) {
-    const oldest = wrapCache.keys().next().value;
-    if (oldest !== undefined) wrapCache.delete(oldest);
-  }
-  return res;
+  if (!clean || len <= maxPerLine) return { lines: clean ? [clean] : [], compact: false };
+  const limit = len <= maxPerLine * 2 ? maxPerLine : Math.ceil(len / 2);
+  const raw = splitCjk(clean, limit).map((s) => s.trim()).filter(Boolean);
+  if (raw.length <= 2) return { lines: raw, compact: len > maxPerLine * 2 };
+  const mid = Math.ceil(raw.length / 2);
+  return {
+    lines: [raw.slice(0, mid).join(""), raw.slice(mid).join("")],
+    compact: true,
+  };
 }
-
-const RE_NON_CONTENT = /[\p{P}\p{S}\s]+/gu;
 
 /** Reading progress [0, 1] within a segment at playback time `t`, preferring word-level timestamps. */
 export function segmentProgress(
@@ -126,16 +100,9 @@ export function segmentProgress(
     let total = 0;
     const weights = new Array<number>(words.length);
     for (let i = 0; i < words.length; i++) {
-      const wt = words[i].w.replace(RE_NON_CONTENT, "").length;
-      weights[i] = wt;
-      total += wt;
-    }
-    if (total === 0) {
-      for (let i = 0; i < words.length; i++) {
-        const wt = words[i].w.trim().length || 1;
-        weights[i] = wt;
-        total += wt;
-      }
+      const w = words[i].w.trim().length || 1;
+      weights[i] = w;
+      total += w;
     }
     if (total > 0) {
       let acc = 0;

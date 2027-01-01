@@ -370,11 +370,6 @@ export function computeHealthCounts(rows: UnifiedSubRow[]): HealthCounts {
   };
 }
 
-const ZH_COLLATOR = new Intl.Collator("zh-Hans-CN", {
-  numeric: true,
-  sensitivity: "base",
-});
-
 export function createRowSearch(
   scoped: UnifiedSubRow[],
   opts: {
@@ -393,19 +388,19 @@ export function createRowSearch(
 
   const sorted = [...list];
   if (opts.sort === "recent-added") {
-    sorted.sort((a, b) => b.createdAt - a.createdAt || ZH_COLLATOR.compare(a.title, b.title));
+    sorted.sort((a, b) => b.createdAt - a.createdAt || a.title.localeCompare(b.title, "zh-CN"));
   } else if (opts.sort === "unread-desc") {
-    sorted.sort((a, b) => b.unreadCount - a.unreadCount || ZH_COLLATOR.compare(a.title, b.title));
+    sorted.sort((a, b) => b.unreadCount - a.unreadCount || a.title.localeCompare(b.title, "zh-CN"));
   } else if (opts.sort === "latest-active") {
     sorted.sort(
-      (a, b) => b.latestPublishedTs - a.latestPublishedTs || ZH_COLLATOR.compare(a.title, b.title)
+      (a, b) => b.latestPublishedTs - a.latestPublishedTs || a.title.localeCompare(b.title, "zh-CN")
     );
   } else if (opts.sort === "stale-first") {
     const score = (r: UnifiedSubRow) =>
       (r.lastError ? 4 : 0) + (r.isUnhealthy ? 2 : 0) + (r.isMuted ? 1 : 0);
     sorted.sort((a, b) => score(b) - score(a) || a.latestPublishedTs - b.latestPublishedTs);
   } else {
-    sorted.sort((a, b) => ZH_COLLATOR.compare(a.title, b.title));
+    sorted.sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
   }
   // 搜索词不改变顺序。仅在实际搜索时构造索引，避免打开整理台时阻塞。
   let fields: string[][] | undefined;

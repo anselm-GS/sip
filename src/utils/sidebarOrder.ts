@@ -97,13 +97,8 @@ export function branchBucketKey(kind: SidebarSubKind): string {
   return `branch:${kind}`;
 }
 
-const ZH_COLLATOR = new Intl.Collator("zh-Hans-CN", {
-  numeric: true,
-  sensitivity: "base",
-});
-
 function compareZh(a: string, b: string): number {
-  return ZH_COLLATOR.compare(a, b);
+  return a.localeCompare(b, "zh-Hans-CN");
 }
 
 export function sortSidebarItems<

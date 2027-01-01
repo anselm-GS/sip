@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on no external modules; pure YouTube embed URL/HTML builders, embed preference heuristic, message parser, and native failover helpers
- * [OUTPUT]: exports YoutubeStreamMode, YOUTUBE_EMBED_FALLBACK_ORIGIN, isValidYoutubeId, toLocalhostUrl, shouldPreferEmbed, isYoutubeBotCheckError, nextNativeStreamMode, buildYoutubeEmbedUrl, buildYoutubeEmbedHtml (fractional ready seek + playing-only 90ms poll + immediate time post on seek/state), parseYoutubeEmbedMessage, buildYoutubeCmdScript (incl. pre-ready destroy teardown), youtubeErrorMessage
+ * [OUTPUT]: exports YoutubeStreamMode, YOUTUBE_EMBED_FALLBACK_ORIGIN, isValidYoutubeId, toLocalhostUrl, shouldPreferEmbed, isYoutubeBotCheckError, nextNativeStreamMode, buildYoutubeEmbedUrl, buildYoutubeEmbedHtml, parseYoutubeEmbedMessage, buildYoutubeCmdScript (incl. pre-ready destroy teardown), youtubeErrorMessage
  * [POS]: Shared YouTube playback helper for MediaWorkspace (localhost /yt-embed chrome-free shield + bidirectional YT.Player bridge + native stream cascade)
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -74,9 +74,7 @@ export function buildYoutubeEmbedHtml(
   rate = 1
 ): string {
   const safeId = isValidYoutubeId(videoId) ? videoId : "";
-  const rawStart = Number.isFinite(startSec) ? Math.max(0, startSec) : 0;
-  const clampedStart = Math.floor(rawStart);
-  const exactStart = Number(rawStart.toFixed(3));
+  const clampedStart = Math.max(0, Math.floor(Number.isFinite(startSec) ? startSec : 0));
   const clampedRate = Math.min(2, Math.max(0.5, Number.isFinite(rate) ? rate : 1));
   const autoNum = autoplay ? 1 : 0;
   return `<!doctype html>
@@ -100,7 +98,6 @@ export function buildYoutubeEmbedHtml(
 (function() {
   var VIDEO_ID = ${JSON.stringify(safeId)};
   var START_SEC = ${clampedStart};
-  var EXACT_START = ${exactStart};
   var AUTOPLAY = ${autoNum};
   var RATE = ${clampedRate};
   var hosts = ["https://www.youtube.com", "https://www.youtube-nocookie.com"];
@@ -136,28 +133,8 @@ export function buildYoutubeEmbedHtml(
     } catch (_) {}
   }
 
-  function stopPolling() {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-  }
-
-  function startPolling() {
-    if (pollTimer || disposed || !player || !ready) return;
-    pollTimer = setInterval(function() {
-      if (disposed || !player || !ready) { stopPolling(); return; }
-      try {
-        var st = typeof player.getPlayerState === "function" ? player.getPlayerState() : 1;
-        if (st !== 1) { stopPolling(); return; }
-        var ct = player.getCurrentTime();
-        var d = Number(player.getDuration()) || 0;
-        if (typeof ct === "number" && isFinite(ct) && (started || ct > 0)) {
-          post({ type: "time", currentTime: ct, duration: d });
-        }
-      } catch (_) {}
-    }, 90);
-  }
-
   function clearTimers() {
-    stopPolling();
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     if (readyTimer) { clearTimeout(readyTimer); readyTimer = null; }
     if (autoplayTimer) { clearTimeout(autoplayTimer); autoplayTimer = null; }
   }
@@ -221,9 +198,6 @@ export function buildYoutubeEmbedHtml(
           readyTimer = null;
           hideCaptions();
           applyPrefs();
-          if (EXACT_START - Math.floor(EXACT_START) >= 0.05 && typeof player.seekTo === "function") {
-            try { player.seekTo(EXACT_START, true); } catch (_) {}
-          }
           var dur = 0;
           try { dur = Number(player.getDuration()) || 0; } catch (_) {}
           post({ type: "ready", duration: dur });
@@ -237,6 +211,16 @@ export function buildYoutubeEmbedHtml(
               } catch (_) {}
             }, 3500);
           }
+          pollTimer = setInterval(function() {
+            if (disposed || !player || !ready) return;
+            try {
+              var ct = player.getCurrentTime();
+              var d = Number(player.getDuration()) || 0;
+              if (typeof ct === "number" && isFinite(ct) && (started || ct > 0)) {
+                post({ type: "time", currentTime: ct, duration: d });
+              }
+            } catch (_) {}
+          }, 250);
         },
         onStateChange: function(e) {
           if (disposed) return;
@@ -244,17 +228,11 @@ export function buildYoutubeEmbedHtml(
           if (e.data === 1) {
             hideCaptions();
             applyPrefs();
-            startPolling();
-          } else {
-            stopPolling();
           }
           var ct = 0, d = 0;
           try { ct = Number(player.getCurrentTime()) || 0; } catch (_) {}
           try { d = Number(player.getDuration()) || 0; } catch (_) {}
           post({ type: "state", state: e.data, currentTime: ct, duration: d });
-          if (e.data === 0 || e.data === 1 || e.data === 2 || e.data === 3) {
-            post({ type: "time", currentTime: ct, duration: d });
-          }
         },
         onError: function(e) {
           if (disposed) return;
@@ -317,11 +295,7 @@ export function buildYoutubeEmbedHtml(
         case "seek":
           var sec = Math.max(0, Number(cmd.seconds) || 0);
           START_SEC = sec;
-          EXACT_START = sec;
           player.seekTo(sec, true);
-          var seekDur = 0;
-          try { seekDur = Number(player.getDuration()) || 0; } catch (_) {}
-          post({ type: "time", currentTime: sec, duration: seekDur });
           break;
         case "setRate":
           desiredRate = Math.min(2, Math.max(0.5, Number(cmd.rate) || 1));

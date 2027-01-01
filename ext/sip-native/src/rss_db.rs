@@ -746,12 +746,10 @@ impl RssDb {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "journal_size_limit", 33_554_432_i64)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "cache_size", -32000_i64)?;
         conn.pragma_update(None, "mmap_size", 134_217_728_i64)?;
-        conn.pragma_update(None, "recursive_triggers", "ON")?;
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS qiaomu_sources (
@@ -1015,181 +1013,7 @@ impl RssDb {
         if db.get_kv(BODY_REPAIR).as_deref() != Some("1") && db.repair_corrupted_readability_html().is_ok() {
             let _ = db.set_kv(BODY_REPAIR, "1");
         }
-        // 注：idx_articles_origin_source_ts_id 已覆盖 (origin, source_id, published_ts DESC, id)，
-        // 并受 perf_baseline::sqlite_explain_query_plan_guards 校验，故不重复建同列索引。
-        db.install_source_stats()?;
         Ok(db)
-    }
-
-    fn install_source_stats(&self) -> Result<()> {
-        const VERSION_KEY: &str = "source_stats_v1_built";
-        let ready = |conn: &Connection| -> Result<bool> {
-            Ok(conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key = ?1 AND value = '1')
-                  AND (SELECT COUNT(*) FROM sqlite_schema WHERE name IN (
-                      'source_stats',
-                      'trg_source_stats_articles_ai',
-                      'trg_source_stats_articles_ad',
-                      'trg_source_stats_articles_au_same_key',
-                      'trg_source_stats_articles_au_move',
-                      'trg_source_stats_read_state_ai',
-                      'trg_source_stats_read_state_ad'
-                  )) = 7",
-                params![VERSION_KEY],
-                |r| r.get(0),
-            )?)
-        };
-        if ready(&self.conn)? {
-            return Ok(());
-        }
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        if !ready(&tx)? {
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS source_stats (
-                    origin TEXT NOT NULL,
-                    source_id TEXT NOT NULL,
-                    article_count INTEGER NOT NULL DEFAULT 0,
-                    unread_count INTEGER NOT NULL DEFAULT 0,
-                    latest_published_ts INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (origin, source_id)
-                ) WITHOUT ROWID;",
-            )?;
-            let built: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key = ?1 AND value = '1')",
-                params![VERSION_KEY],
-                |r| r.get(0),
-            )?;
-            if !built {
-                Self::rebuild_source_stats_in(&tx)?;
-            }
-            tx.execute_batch(
-                "CREATE TRIGGER IF NOT EXISTS trg_source_stats_articles_ai AFTER INSERT ON articles
-                BEGIN
-                    INSERT INTO source_stats(origin, source_id, article_count, unread_count, latest_published_ts)
-                    VALUES (
-                        NEW.origin,
-                        NEW.source_id,
-                        1,
-                        CASE WHEN EXISTS (SELECT 1 FROM read_state WHERE article_id = NEW.id) THEN 0 ELSE 1 END,
-                        COALESCE(NEW.published_ts, 0)
-                    )
-                    ON CONFLICT(origin, source_id) DO UPDATE SET
-                        article_count = article_count + 1,
-                        unread_count = unread_count + excluded.unread_count,
-                        latest_published_ts = MAX(latest_published_ts, excluded.latest_published_ts);
-                END;
-
-                CREATE TRIGGER IF NOT EXISTS trg_source_stats_articles_ad AFTER DELETE ON articles
-                BEGIN
-                    UPDATE source_stats
-                    SET article_count = MAX(0, article_count - 1),
-                        unread_count = MAX(0, unread_count - CASE
-                            WHEN EXISTS (SELECT 1 FROM read_state WHERE article_id = OLD.id) THEN 0 ELSE 1 END),
-                        latest_published_ts = CASE
-                            WHEN COALESCE(OLD.published_ts, 0) >= latest_published_ts THEN
-                                COALESCE((SELECT MAX(published_ts) FROM articles WHERE origin = OLD.origin AND source_id = OLD.source_id), 0)
-                            ELSE latest_published_ts END
-                    WHERE origin = OLD.origin AND source_id = OLD.source_id;
-                    DELETE FROM source_stats
-                    WHERE origin = OLD.origin AND source_id = OLD.source_id AND article_count <= 0;
-                END;
-
-                CREATE TRIGGER IF NOT EXISTS trg_source_stats_articles_au_same_key
-                AFTER UPDATE OF published_ts ON articles
-                WHEN OLD.id IS NEW.id AND OLD.origin IS NEW.origin AND OLD.source_id IS NEW.source_id
-                  AND OLD.published_ts IS NOT NEW.published_ts
-                BEGIN
-                    UPDATE source_stats
-                    SET latest_published_ts = CASE
-                        WHEN COALESCE(NEW.published_ts, 0) > latest_published_ts THEN COALESCE(NEW.published_ts, 0)
-                        WHEN COALESCE(OLD.published_ts, 0) >= latest_published_ts THEN
-                            COALESCE((SELECT MAX(published_ts) FROM articles WHERE origin = NEW.origin AND source_id = NEW.source_id), 0)
-                        ELSE latest_published_ts END
-                    WHERE origin = NEW.origin AND source_id = NEW.source_id;
-                END;
-
-                CREATE TRIGGER IF NOT EXISTS trg_source_stats_articles_au_move
-                AFTER UPDATE OF id, origin, source_id, published_ts ON articles
-                WHEN OLD.id IS NOT NEW.id OR OLD.origin IS NOT NEW.origin OR OLD.source_id IS NOT NEW.source_id
-                BEGIN
-                    UPDATE source_stats
-                    SET article_count = MAX(0, article_count - 1),
-                        unread_count = MAX(0, unread_count - CASE
-                            WHEN EXISTS (SELECT 1 FROM read_state WHERE article_id = OLD.id) THEN 0 ELSE 1 END),
-                        latest_published_ts = CASE
-                            WHEN COALESCE(OLD.published_ts, 0) >= latest_published_ts THEN
-                                COALESCE((SELECT MAX(published_ts) FROM articles WHERE origin = OLD.origin AND source_id = OLD.source_id), 0)
-                            ELSE latest_published_ts END
-                    WHERE origin = OLD.origin AND source_id = OLD.source_id;
-                    DELETE FROM source_stats
-                    WHERE origin = OLD.origin AND source_id = OLD.source_id AND article_count <= 0;
-                    INSERT INTO source_stats(origin, source_id, article_count, unread_count, latest_published_ts)
-                    VALUES (
-                        NEW.origin,
-                        NEW.source_id,
-                        1,
-                        CASE WHEN EXISTS (SELECT 1 FROM read_state WHERE article_id = NEW.id) THEN 0 ELSE 1 END,
-                        COALESCE(NEW.published_ts, 0)
-                    )
-                    ON CONFLICT(origin, source_id) DO UPDATE SET
-                        article_count = article_count + 1,
-                        unread_count = unread_count + excluded.unread_count,
-                        latest_published_ts = MAX(latest_published_ts, excluded.latest_published_ts);
-                END;
-
-                CREATE TRIGGER IF NOT EXISTS trg_source_stats_read_state_ai AFTER INSERT ON read_state
-                BEGIN
-                    UPDATE source_stats
-                    SET unread_count = MAX(0, unread_count - 1)
-                    WHERE (origin, source_id) = (
-                        SELECT a.origin, a.source_id FROM articles a WHERE a.id = NEW.article_id
-                    );
-                END;
-
-                CREATE TRIGGER IF NOT EXISTS trg_source_stats_read_state_ad AFTER DELETE ON read_state
-                BEGIN
-                    UPDATE source_stats
-                    SET unread_count = MIN(article_count, unread_count + 1)
-                    WHERE (origin, source_id) = (
-                        SELECT a.origin, a.source_id FROM articles a WHERE a.id = OLD.article_id
-                    );
-                END;",
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn rebuild_source_stats(&self) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        Self::rebuild_source_stats_in(&tx)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    fn rebuild_source_stats_in(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-        tx.execute("DELETE FROM source_stats", [])?;
-        tx.execute(
-            "INSERT INTO source_stats(origin, source_id, article_count, unread_count, latest_published_ts)
-             SELECT a.origin,
-                    a.source_id,
-                    COUNT(*) AS article_count,
-                    SUM(CASE WHEN r.article_id IS NULL THEN 1 ELSE 0 END) AS unread_count,
-                    COALESCE(MAX(a.published_ts), 0) AS latest_published_ts
-             FROM articles a
-             LEFT JOIN read_state r ON r.article_id = a.id
-             GROUP BY a.origin, a.source_id",
-            [],
-        )?;
-        tx.execute(
-            "INSERT INTO kv_settings(key, value) VALUES('source_stats_v1_built', '1')
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [],
-        )?;
-        Ok(())
     }
 
     /// Clears corrupted `readability-page-1` bodies created before binary/image Content-Type guards.
@@ -1212,7 +1036,7 @@ impl RssDb {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "query_only", "ON")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        conn.pragma_update(None, "cache_size", -4000_i64)?;
+        conn.pragma_update(None, "cache_size", -16000_i64)?;
         conn.pragma_update(None, "mmap_size", 134_217_728_i64)?;
         Ok(Self { conn })
     }
@@ -1845,7 +1669,7 @@ impl RssDb {
     }
 
     pub fn list_qiaomu_sources(&self) -> Result<Vec<QiaomuSource>> {
-        let mut stmt = self.conn.prepare_cached(
+        let mut stmt = self.conn.prepare(
             "SELECT q.id,
                     COALESCE(NULLIF(q.custom_name,''), q.name) AS display_name,
                     q.name AS original_name,
@@ -1857,9 +1681,17 @@ impl RssDb {
                     COALESCE(q.subscribed, 1) AS subscribed,
                     q.divider,
                     COALESCE(s.unread_count, 0) AS unread_count,
-                    COALESCE(s.latest_published_ts, 0) AS latest_published_ts
+                    COALESCE(s.latest_ts, 0) AS latest_published_ts
              FROM qiaomu_sources q
-             LEFT JOIN source_stats s ON s.origin = 'qiaomu' AND s.source_id = q.id
+             LEFT JOIN (
+               SELECT a.source_id,
+                      COALESCE(MAX(a.published_ts), 0) AS latest_ts,
+                      SUM(CASE WHEN r.article_id IS NULL THEN 1 ELSE 0 END) AS unread_count
+               FROM articles a
+               LEFT JOIN read_state r ON r.article_id = a.id
+               WHERE a.origin = 'qiaomu'
+               GROUP BY a.source_id
+             ) s ON s.source_id = q.id
              WHERE q.enabled = 1
              ORDER BY q.divider, display_name",
         )?;
@@ -2184,13 +2016,6 @@ impl RssDb {
     }
 
     pub fn get_feed_folder_parents(&self) -> BTreeMap<String, String> {
-        self.get_feed_folder_parents_for_folders(&self.list_feed_folders())
-    }
-
-    pub fn get_feed_folder_parents_for_folders(
-        &self,
-        folders: &[String],
-    ) -> BTreeMap<String, String> {
         let raw: BTreeMap<String, String> = self
             .get_kv("feed_folder_parents")
             .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
@@ -2198,7 +2023,7 @@ impl RssDb {
         if raw.is_empty() {
             return raw;
         }
-        sanitize_folder_parents(folders, raw)
+        sanitize_folder_parents(&self.list_feed_folders(), raw)
     }
 
     fn save_feed_folder_parents(
@@ -2651,46 +2476,6 @@ impl RssDb {
         Ok(())
     }
 
-    pub fn count_personal_feeds(&self) -> Result<usize> {
-        let count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM personal_feeds", [], |r| r.get(0))?;
-        Ok(count.max(0) as usize)
-    }
-
-    pub fn list_personal_feeds_light(&self) -> Result<Vec<PersonalFeed>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, title, url, group_name, site_url, updated_at, last_error,
-                    COALESCE(NULLIF(feed_kind,''), 'rss') AS feed_kind,
-                    COALESCE(platform, '') AS platform,
-                    COALESCE(handle, '') AS handle,
-                    avatar_url,
-                    COALESCE(NULLIF(created_at, 0), updated_at, 0) AS created_at
-             FROM personal_feeds
-             ORDER BY group_name, title",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(PersonalFeed {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                url: r.get(2)?,
-                group_name: r.get(3)?,
-                site_url: r.get(4)?,
-                updated_at: r.get(5)?,
-                last_error: r.get(6)?,
-                unread_count: 0,
-                feed_kind: r.get(7)?,
-                platform: r.get(8)?,
-                handle: r.get(9)?,
-                avatar_url: r.get(10)?,
-                created_at: r.get(11)?,
-                article_count: 0,
-                latest_published_ts: 0,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
     pub fn list_personal_feeds(&self) -> Result<Vec<PersonalFeed>> {
         self.personal_feed_rows(None)
     }
@@ -2700,8 +2485,9 @@ impl RssDb {
     }
 
     fn personal_feed_rows(&self, id: Option<&str>) -> Result<Vec<PersonalFeed>> {
+        // 将单源约束放进聚合子查询。只限定外层仍需统计全部订阅。
         let (scope, feed) = match id {
-            Some(_) => ("AND source_id = ?1", "WHERE f.id = ?1"),
+            Some(_) => ("AND a.source_id = ?1", "WHERE f.id = ?1"),
             None => ("", ""),
         };
         let mut stmt = self.conn.prepare_cached(&format!(
@@ -2716,13 +2502,14 @@ impl RssDb {
                     COALESCE(s.latest_ts, 0) AS latest_published_ts
              FROM personal_feeds f
              LEFT JOIN (
-               SELECT source_id,
-                      SUM(article_count) AS article_count,
-                      COALESCE(MAX(latest_published_ts), 0) AS latest_ts,
-                      SUM(unread_count) AS unread_count
-               FROM source_stats
-               WHERE origin IN ('personal', 'social') {scope}
-               GROUP BY source_id
+               SELECT a.source_id,
+                      COUNT(*) AS article_count,
+                      COALESCE(MAX(a.published_ts), 0) AS latest_ts,
+                      SUM(CASE WHEN r.article_id IS NULL THEN 1 ELSE 0 END) AS unread_count
+               FROM articles a
+               LEFT JOIN read_state r ON r.article_id = a.id
+               WHERE a.origin IN ('personal', 'social') {scope}
+               GROUP BY a.source_id
              ) s ON s.source_id = f.id
              {feed}
              ORDER BY f.group_name, f.title"
@@ -3030,164 +2817,6 @@ impl RssDb {
     ) -> Result<Vec<RssArticle>> {
         let safe_limit = limit.clamp(1, 501);
         let mut safe_offset = offset.max(0);
-        let has_explicit_source = source_id.is_some_and(|s| !s.is_empty());
-        let group_filter = group_name.filter(|s| !s.is_empty());
-
-        // 自适应稀疏分组：先从分组表解析源 ID 并查 source_stats 行数；空分组立即返回，
-        // 稀疏分组走 CROSS JOIN json_each -> idx_articles_source_ts 避免扫全库时间索引。
-        let mut resolved_folder_ids: Option<Vec<String>> = None;
-        let mut sparse_folder_json: Option<String> = None;
-        if !has_explicit_source {
-            if let Some(grp) = group_filter {
-                let targets = self.folder_and_descendants(grp);
-                if targets.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let placeholders = vec!["?"; targets.len()].join(", ");
-                let sql_ids = format!(
-                    "SELECT id FROM personal_feeds WHERE group_name IN ({placeholders})
-                     UNION
-                     SELECT id FROM qiaomu_sources WHERE group_name IN ({placeholders}) AND subscribed = 1
-                     UNION
-                     SELECT id FROM obsidian_sources WHERE group_name IN ({placeholders})"
-                );
-                let mut bind_ids: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(targets.len() * 3);
-                for _ in 0..3 {
-                    for t in &targets {
-                        bind_ids.push(t as &dyn rusqlite::ToSql);
-                    }
-                }
-                let mut id_stmt = self.conn.prepare_cached(&sql_ids)?;
-                let ids: Vec<String> = id_stmt
-                    .query_map(bind_ids.as_slice(), |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                if ids.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let ids_json = serde_json::to_string(&ids)?;
-                let total_rows: i64 = self
-                    .conn
-                    .prepare_cached(
-                        "SELECT COALESCE(SUM(article_count), 0) FROM source_stats
-                         WHERE source_id IN (SELECT value FROM json_each(?1))",
-                    )?
-                    .query_row(params![&ids_json], |r| r.get(0))?;
-                if ids.len() <= 48 && total_rows <= 4000 {
-                    sparse_folder_json = Some(ids_json);
-                }
-                resolved_folder_ids = Some(ids);
-            }
-        }
-
-        // 零未读极速路径：基于触发器维护的 source_stats 判断当前作用域是否仍有未读文章。
-        if only_unread && !only_bookmarked {
-            let has_unread = if let Some(sid) = source_id.filter(|s| !s.is_empty()) {
-                match origin.filter(|s| !s.is_empty()) {
-                    Some("all") => self
-                        .conn
-                        .prepare_cached(
-                            "SELECT COALESCE(SUM(unread_count), 0) FROM source_stats
-                             WHERE source_id = ?1 AND origin IN ('qiaomu', 'personal', 'social', 'obsidian')",
-                        )?
-                        .query_row(params![sid], |r| r.get::<_, i64>(0))?
-                        > 0,
-                    Some("article") => self
-                        .conn
-                        .prepare_cached(
-                            "SELECT COALESCE(SUM(unread_count), 0) FROM source_stats
-                             WHERE source_id = ?1 AND origin IN ('qiaomu', 'personal', 'obsidian')",
-                        )?
-                        .query_row(params![sid], |r| r.get::<_, i64>(0))?
-                        > 0,
-                    Some(o) => self
-                        .conn
-                        .prepare_cached(
-                            "SELECT COALESCE(SUM(unread_count), 0) FROM source_stats
-                             WHERE source_id = ?1 AND origin = ?2",
-                        )?
-                        .query_row(params![sid, o], |r| r.get::<_, i64>(0))?
-                        > 0,
-                    None => self
-                        .conn
-                        .prepare_cached(
-                            "SELECT COALESCE(SUM(unread_count), 0) FROM source_stats
-                             WHERE source_id = ?1",
-                        )?
-                        .query_row(params![sid], |r| r.get::<_, i64>(0))?
-                        > 0,
-                }
-            } else if let Some(ref ids) = resolved_folder_ids {
-                let json = sparse_folder_json
-                    .clone()
-                    .unwrap_or_else(|| serde_json::to_string(ids).unwrap_or_else(|_| "[]".into()));
-                self.conn
-                    .prepare_cached(
-                        "SELECT COALESCE(SUM(unread_count), 0) FROM source_stats
-                         WHERE source_id IN (SELECT value FROM json_each(?1))",
-                    )?
-                    .query_row(params![json], |r| r.get::<_, i64>(0))?
-                    > 0
-            } else if let Some(div) = divider.filter(|s| !s.is_empty()) {
-                self.conn
-                    .prepare_cached(
-                        "SELECT COALESCE(SUM(s.unread_count), 0) FROM source_stats s
-                         JOIN qiaomu_sources q ON q.id = s.source_id
-                         WHERE s.origin = 'qiaomu' AND q.divider = ?1",
-                    )?
-                    .query_row(params![div], |r| r.get::<_, i64>(0))?
-                    > 0
-            } else {
-                match origin.filter(|s| !s.is_empty()) {
-                    Some("all") => self
-                        .conn
-                        .prepare_cached(
-                            "SELECT COALESCE(SUM(s.unread_count), 0) FROM source_stats s
-                             LEFT JOIN qiaomu_sources q ON q.id = s.source_id
-                             WHERE s.origin IN ('qiaomu', 'personal', 'social', 'obsidian')
-                               AND (s.origin != 'qiaomu' OR q.id IS NULL OR q.subscribed = 1)",
-                        )?
-                        .query_row([], |r| r.get::<_, i64>(0))?
-                        > 0,
-                    Some("article") => self
-                        .conn
-                        .prepare_cached(
-                            "SELECT COALESCE(SUM(s.unread_count), 0) FROM source_stats s
-                             LEFT JOIN qiaomu_sources q ON q.id = s.source_id
-                             WHERE s.origin IN ('qiaomu', 'personal', 'obsidian')
-                               AND (s.origin != 'qiaomu' OR q.id IS NULL OR q.subscribed = 1)",
-                        )?
-                        .query_row([], |r| r.get::<_, i64>(0))?
-                        > 0,
-                    Some("qiaomu") => self
-                        .conn
-                        .prepare_cached(
-                            "SELECT COALESCE(SUM(s.unread_count), 0) FROM source_stats s
-                             LEFT JOIN qiaomu_sources q ON q.id = s.source_id
-                             WHERE s.origin = 'qiaomu'
-                               AND (q.id IS NULL OR q.subscribed = 1)",
-                        )?
-                        .query_row([], |r| r.get::<_, i64>(0))?
-                        > 0,
-                    Some(o) => self
-                        .conn
-                        .prepare_cached(
-                            "SELECT COALESCE(SUM(unread_count), 0) FROM source_stats
-                             WHERE origin = ?1",
-                        )?
-                        .query_row(params![o], |r| r.get::<_, i64>(0))?
-                        > 0,
-                    None => self
-                        .conn
-                        .prepare_cached("SELECT COALESCE(SUM(unread_count), 0) FROM source_stats")?
-                        .query_row([], |r| r.get::<_, i64>(0))?
-                        > 0,
-                }
-            };
-            if !has_unread {
-                return Ok(Vec::new());
-            }
-        }
-
         // 收藏夹按保存时间排序。订阅内的“仅看收藏”保留原频道顺序。
         let saved_order = only_bookmarked
             && [origin, source_id, divider, group_name].into_iter().all(|v| v.is_none_or(str::is_empty));
@@ -3217,16 +2846,9 @@ impl RssDb {
                     COALESCE(am.reading_minutes, 0) AS reading_minutes,
                     0 AS hl_count,
                     a.social_meta_json,
-                    CASE WHEN a.origin = 'social' AND (LENGTH(COALESCE(a.content_html, '')) <= 16000 OR (TRIM(COALESCE(a.summary, '')) = '' AND TRIM(COALESCE(a.social_meta_json, '')) = '')) THEN a.content_html ELSE NULL END AS social_html
-             FROM ",
+                    CASE WHEN a.origin = 'social' THEN a.content_html ELSE NULL END AS social_html
+             FROM articles a ",
         );
-        let mut bind: Vec<String> = Vec::new();
-        if let Some(ref ids_json) = sparse_folder_json {
-            sql.push_str("(SELECT value AS sid FROM json_each(?)) sf CROSS JOIN articles a ON a.source_id = sf.sid ");
-            bind.push(ids_json.clone());
-        } else {
-            sql.push_str("articles a ");
-        }
         if !only_bookmarked {
             sql.push_str("LEFT ");
         }
@@ -3242,6 +2864,7 @@ impl RssDb {
              LEFT JOIN article_meta am ON am.article_id = a.id
              WHERE 1=1",
         );
+        let mut bind: Vec<String> = Vec::new();
         // 末行已移除时沿用前端按现存条目计算的偏移量。
         let cursor_id = after_id.filter(|s| !s.is_empty());
         if let Some(id) = cursor_id.filter(|_| saved_order) {
@@ -3285,6 +2908,7 @@ impl RssDb {
                 safe_offset = 0;
             }
         }
+        let has_explicit_source = source_id.is_some_and(|s| !s.is_empty());
         if !saved_order && !has_explicit_source && matches!(origin, Some("all" | "article" | "personal" | "social")) {
             sql.push_str(" AND a.source_id NOT GLOB 'preview[-:]*'");
         }
@@ -3322,17 +2946,15 @@ impl RssDb {
             sql.push_str(" AND qs.divider = ?");
             bind.push(div.to_string());
         }
-        if let Some(grp) = group_filter {
-            if sparse_folder_json.is_none() {
-                let targets = self.folder_and_descendants(grp);
-                let placeholders = vec!["?"; targets.len()].join(", ");
-                sql.push_str(&format!(
-                    " AND (pf.group_name IN ({placeholders}) OR (qs.group_name IN ({placeholders}) AND qs.subscribed = 1) OR os.group_name IN ({placeholders}))"
-                ));
-                for _ in 0..3 {
-                    for t in &targets {
-                        bind.push(t.clone());
-                    }
+        if let Some(grp) = group_name.filter(|s| !s.is_empty()) {
+            let targets = self.folder_and_descendants(grp);
+            let placeholders = vec!["?"; targets.len()].join(", ");
+            sql.push_str(&format!(
+                " AND (pf.group_name IN ({placeholders}) OR (qs.group_name IN ({placeholders}) AND qs.subscribed = 1) OR os.group_name IN ({placeholders}))"
+            ));
+            for _ in 0..3 {
+                for t in &targets {
+                    bind.push(t.clone());
                 }
             }
         }
@@ -3450,103 +3072,6 @@ impl RssDb {
         Ok(items)
     }
 
-    pub fn list_articles_by_ids(&self, ids: &[String]) -> Result<Vec<RssArticle>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids_json = serde_json::to_string(ids)?;
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT a.id, a.source_id,
-                    COALESCE(NULLIF(qs.custom_name,''), NULLIF(pf.title,''), NULLIF(os.name,''), NULLIF(a.source_name,''), qs.name, a.source_id) AS sname,
-                    a.origin, a.title, a.title_zh, a.summary, a.link, a.image,
-                    a.audio_url, a.video_url, a.published, a.published_ts,
-                    a.rewrite_title,
-                    (a.rewrite_body IS NOT NULL AND a.rewrite_body != '') AS has_rw,
-                    (a.translation_md IS NOT NULL AND a.translation_md != '') AS has_tr,
-                    (rs.article_id IS NOT NULL) AS is_read,
-                    (bm.article_id IS NOT NULL) AS is_bookmarked,
-                    am.local_path,
-                    COALESCE(am.labels_json, '[]') AS labels_json,
-                    COALESCE(am.doc_note, '') AS doc_note,
-                    COALESCE(am.triage_status, '') AS triage_status,
-                    COALESCE(am.reading_minutes, 0) AS reading_minutes,
-                    0 AS hl_count,
-                    a.social_meta_json,
-                    CASE WHEN a.origin = 'social' AND (LENGTH(COALESCE(a.content_html, '')) <= 16000 OR (TRIM(COALESCE(a.summary, '')) = '' AND TRIM(COALESCE(a.social_meta_json, '')) = '')) THEN a.content_html ELSE NULL END AS social_html
-             FROM articles a
-             LEFT JOIN bookmarks bm ON bm.article_id = a.id
-             LEFT JOIN qiaomu_sources qs ON qs.id = a.source_id
-             LEFT JOIN personal_feeds pf ON pf.id = a.source_id
-             LEFT JOIN obsidian_sources os ON os.id = a.source_id
-             LEFT JOIN read_state rs ON rs.article_id = a.id
-             LEFT JOIN article_meta am ON am.article_id = a.id
-             WHERE a.id IN (SELECT value FROM json_each(?1))",
-        )?;
-        let rows = stmt.query_map(params![&ids_json], |r| {
-            let labels_raw: String = r.get(19)?;
-            let labels = serde_json::from_str::<Vec<String>>(&labels_raw).unwrap_or_default();
-            let note_raw: String = r.get(20)?;
-            Ok(RssArticle {
-                id: r.get(0)?,
-                source_id: r.get(1)?,
-                source_name: r.get(2)?,
-                origin: r.get(3)?,
-                title: r.get(4)?,
-                title_zh: r.get(5)?,
-                summary: r.get(6)?,
-                link: r.get(7)?,
-                image: r.get(8)?,
-                audio_url: r.get(9)?,
-                video_url: r.get(10)?,
-                published: r.get(11)?,
-                published_ts: r.get(12)?,
-                content_html: r.get(25)?,
-                rewrite_title: r.get(13)?,
-                rewrite_body: None,
-                translation_md: None,
-                has_rewrite: r.get::<_, i32>(14)? != 0,
-                has_translation: r.get::<_, i32>(15)? != 0,
-                is_read: r.get::<_, i32>(16)? != 0,
-                is_bookmarked: r.get::<_, i32>(17)? != 0,
-                local_path: r.get(18)?,
-                labels,
-                doc_note: if note_raw.is_empty() { None } else { Some(note_raw) },
-                triage_status: r.get(21)?,
-                reading_minutes: r.get(22)?,
-                highlight_count: r.get(23)?,
-                social_meta_json: r.get(24)?,
-            })
-        })?;
-        let mut by_id: HashMap<String, RssArticle> = HashMap::with_capacity(ids.len());
-        for art in rows {
-            let art = art?;
-            by_id.insert(art.id.clone(), art);
-        }
-        if !by_id.is_empty() {
-            let mut hl_stmt = self.conn.prepare_cached(
-                "SELECT source_id, COUNT(*) FROM highlights
-                 WHERE deleted_at IS NULL AND source_id IN (SELECT value FROM json_each(?1))
-                 GROUP BY source_id",
-            )?;
-            let counts: HashMap<String, i64> = hl_stmt
-                .query_map(params![&ids_json], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                })?
-                .flatten()
-                .collect();
-            for (id, art) in &mut by_id {
-                art.highlight_count = counts.get(id).copied().unwrap_or(0);
-            }
-        }
-        let mut ordered = Vec::with_capacity(by_id.len());
-        for id in ids {
-            if let Some(art) = by_id.remove(id) {
-                ordered.push(art);
-            }
-        }
-        Ok(ordered)
-    }
-
     pub fn get_article(&self, id: &str) -> Result<Option<RssArticle>> {
         let mut res = self.conn
             .query_row(
@@ -3623,8 +3148,7 @@ impl RssDb {
         if read {
             let now = chrono::Utc::now().timestamp_millis();
             self.conn.execute(
-                "INSERT INTO read_state(article_id, read_at) VALUES(?1, ?2)
-                 ON CONFLICT(article_id) DO UPDATE SET read_at = excluded.read_at",
+                "INSERT OR REPLACE INTO read_state(article_id, read_at) VALUES(?1, ?2)",
                 params![id, now],
             )?;
             let _ = self.clear_sync_tombstone("read_state", id);
@@ -3801,31 +3325,12 @@ impl RssDb {
             params![snap.id],
         )?;
         tx.execute(
-            "INSERT INTO articles(
+            "INSERT OR REPLACE INTO articles(
                 id, source_id, source_name, origin, title, title_zh, summary, link,
                 image, audio_url, video_url, published, published_ts,
                 content_html, rewrite_title, rewrite_body, translation_md, fetched_at,
                 social_meta_json
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
-             ON CONFLICT(id) DO UPDATE SET
-               source_id = excluded.source_id,
-               source_name = excluded.source_name,
-               origin = excluded.origin,
-               title = excluded.title,
-               title_zh = excluded.title_zh,
-               summary = excluded.summary,
-               link = excluded.link,
-               image = excluded.image,
-               audio_url = excluded.audio_url,
-               video_url = excluded.video_url,
-               published = excluded.published,
-               published_ts = excluded.published_ts,
-               content_html = excluded.content_html,
-               rewrite_title = excluded.rewrite_title,
-               rewrite_body = excluded.rewrite_body,
-               translation_md = excluded.translation_md,
-               fetched_at = excluded.fetched_at,
-               social_meta_json = excluded.social_meta_json",
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             params![
                 snap.id,
                 snap.source_id,
@@ -3850,8 +3355,7 @@ impl RssDb {
         )?;
         if let Some(read_at) = snap.read_at {
             tx.execute(
-                "INSERT INTO read_state(article_id, read_at) VALUES(?1, ?2)
-                 ON CONFLICT(article_id) DO UPDATE SET read_at = excluded.read_at",
+                "INSERT OR REPLACE INTO read_state(article_id, read_at) VALUES(?1, ?2)",
                 params![snap.id, read_at],
             )?;
         }
@@ -7398,250 +6902,5 @@ fn repair_sync_polluted_feeds_heals_social_kinds_and_removes_media_mirrors_prese
 
     // Second pass is a no-op
     assert_eq!(db.repair_sync_polluted_feeds(&media_urls)?, (0, 0));
-    Ok(())
-}
-
-#[cfg(test)]
-fn snapshot_source_stats_raw(conn: &Connection) -> Result<Vec<(String, String, i64, i64, i64)>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.origin, a.source_id, COUNT(*),
-                SUM(CASE WHEN r.article_id IS NULL THEN 1 ELSE 0 END),
-                COALESCE(MAX(a.published_ts), 0)
-         FROM articles a
-         LEFT JOIN read_state r ON r.article_id = a.id
-         GROUP BY a.origin, a.source_id
-         ORDER BY a.origin, a.source_id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-#[cfg(test)]
-fn snapshot_source_stats_table(conn: &Connection) -> Result<Vec<(String, String, i64, i64, i64)>> {
-    let mut stmt = conn.prepare(
-        "SELECT origin, source_id, article_count, unread_count, latest_published_ts
-         FROM source_stats
-         ORDER BY origin, source_id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-#[test]
-fn source_stats_matches_raw_aggregation_across_all_mutations() -> Result<()> {
-    let mut db = RssDb::open(Path::new(":memory:"))?;
-    let assert_exact = |db: &RssDb, step: &str| -> Result<()> {
-        let got = snapshot_source_stats_table(db.conn())?;
-        let want = snapshot_source_stats_raw(db.conn())?;
-        assert_eq!(got, want, "source_stats drifted at step: {step}");
-        Ok(())
-    };
-
-    // 1. Pre-insert read_state before article arrives (sync ordering)
-    db.conn().execute(
-        "INSERT INTO read_state(article_id, read_at) VALUES('p1', 10)",
-        [],
-    )?;
-    assert_exact(&db, "pre-insert read_state")?;
-
-    // 2. Bulk insert across origins and sources
-    let arts = vec![
-        RssArticle {
-            id: "p1".into(),
-            source_id: "s1".into(),
-            origin: "personal".into(),
-            title: "P1".into(),
-            published_ts: 100,
-            ..Default::default()
-        },
-        RssArticle {
-            id: "p2".into(),
-            source_id: "s1".into(),
-            origin: "personal".into(),
-            title: "P2".into(),
-            published_ts: 200,
-            ..Default::default()
-        },
-        RssArticle {
-            id: "q1".into(),
-            source_id: "qs1".into(),
-            origin: "qiaomu".into(),
-            title: "Q1".into(),
-            published_ts: 300,
-            ..Default::default()
-        },
-    ];
-    db.upsert_articles(&arts)?;
-    assert_exact(&db, "initial upsert")?;
-
-    // 3. Conflict update changing published_ts up and down
-    db.conn().execute(
-        "UPDATE articles SET published_ts = 500 WHERE id = 'p1'",
-        [],
-    )?;
-    assert_exact(&db, "update published_ts up")?;
-    db.conn().execute(
-        "UPDATE articles SET published_ts = 150 WHERE id = 'p1'",
-        [],
-    )?;
-    assert_exact(&db, "update published_ts down")?;
-
-    // 4. Conflict update moving origin + source_id
-    db.conn().execute(
-        "UPDATE articles SET origin = 'social', source_id = 's2', published_ts = 900 WHERE id = 'p2'",
-        [],
-    )?;
-    assert_exact(&db, "move origin and source_id")?;
-
-    // 5. Primary key rename on articles
-    db.conn().execute("UPDATE articles SET id = 'p1_new' WHERE id = 'p1'", [])?;
-    assert_exact(&db, "rename article id")?;
-
-    // 6. INSERT OR REPLACE on articles and read_state (recursive_triggers=ON)
-    db.conn().execute(
-        "INSERT OR REPLACE INTO articles(id, source_id, origin, title, published_ts)
-         VALUES('q1', 'qs1', 'qiaomu', 'Q1 replaced', 400)",
-        [],
-    )?;
-    assert_exact(&db, "INSERT OR REPLACE article")?;
-
-    db.set_read("q1", true)?;
-    db.set_read("q1", true)?; // idempotent repeat
-    assert_exact(&db, "set_read true twice")?;
-
-    db.conn().execute(
-        "INSERT OR REPLACE INTO read_state(article_id, read_at) VALUES('q1', 999)",
-        [],
-    )?;
-    assert_exact(&db, "INSERT OR REPLACE read_state")?;
-
-    db.set_read("q1", false)?;
-    assert_exact(&db, "set_read false")?;
-
-    // 7. Batch mark read
-    db.batch_mark_articles_read(&["q1".into(), "p1_new".into()])?;
-    assert_exact(&db, "batch_mark_articles_read")?;
-
-    // 8. Delete + restore
-    let snap = db.delete_article("p1_new", false)?.expect("snapshot");
-    assert_exact(&db, "delete_article")?;
-    db.restore_article(&snap)?;
-    assert_exact(&db, "restore_article")?;
-
-    // 9. Delete last article in a source cleans up zero row
-    db.delete_article("p2", false)?;
-    assert_exact(&db, "delete last article in source")?;
-
-    // 10. Verify rebuild_source_stats produces identical output
-    db.conn().execute("DELETE FROM source_stats", [])?;
-    db.rebuild_source_stats()?;
-    assert_exact(&db, "rebuild_source_stats")?;
-    Ok(())
-}
-
-#[test]
-fn adaptive_sparse_folder_and_zero_unread_and_batch_ids() -> Result<()> {
-    let mut db = RssDb::open(Path::new(":memory:"))?;
-    db.create_feed_folder("AI")?;
-    db.create_feed_folder_with_parent("Agent", Some("AI"))?;
-    let folders = db.list_feed_folders();
-    let parents = db.get_feed_folder_parents_for_folders(&folders);
-    assert_eq!(parents.get("Agent").map(String::as_str), Some("AI"));
-
-    db.upsert_personal_feed(&PersonalFeed {
-        id: "f_ai".into(),
-        title: "AI Feed".into(),
-        url: "https://example.com/ai.xml".into(),
-        group_name: "AI".into(),
-        ..Default::default()
-    })?;
-    db.upsert_personal_feed(&PersonalFeed {
-        id: "f_agent".into(),
-        title: "Agent Feed".into(),
-        url: "https://example.com/agent.xml".into(),
-        group_name: "Agent".into(),
-        ..Default::default()
-    })?;
-    db.upsert_personal_feed(&PersonalFeed {
-        id: "f_other".into(),
-        title: "Other Feed".into(),
-        url: "https://example.com/other.xml".into(),
-        group_name: "Life".into(),
-        ..Default::default()
-    })?;
-    assert_eq!(db.count_personal_feeds()?, 3);
-    assert_eq!(db.list_personal_feeds_light()?.len(), 3);
-
-    let big_html = format!("<p>{}</p>", "x".repeat(20_000));
-    db.upsert_articles(&[
-        RssArticle {
-            id: "a1".into(),
-            source_id: "f_ai".into(),
-            origin: "personal".into(),
-            title: "AI 1".into(),
-            published_ts: 100,
-            ..Default::default()
-        },
-        RssArticle {
-            id: "a2".into(),
-            source_id: "f_agent".into(),
-            origin: "personal".into(),
-            title: "Agent 1".into(),
-            published_ts: 200,
-            ..Default::default()
-        },
-        RssArticle {
-            id: "s1".into(),
-            source_id: "f_other".into(),
-            origin: "social".into(),
-            title: "Long social".into(),
-            summary: "short summary".into(),
-            content_html: Some(big_html.clone()),
-            published_ts: 300,
-            ..Default::default()
-        },
-    ])?;
-
-    // Sparse folder query includes parent + child and preserves descending timestamp order
-    let folder_rows = db.list_articles(None, None, None, Some("AI"), false, false, None, 20)?;
-    let folder_ids: Vec<&str> = folder_rows.iter().map(|a| a.id.as_str()).collect();
-    assert_eq!(folder_ids, vec!["a2", "a1"]);
-
-    // Oversized social HTML omitted in list projection, preserved in get_article
-    let social_list = db.list_articles(Some("social"), None, None, None, false, false, None, 20)?;
-    assert_eq!(social_list.len(), 1);
-    assert!(social_list[0].content_html.is_none());
-    let social_detail = db.get_article("s1")?.expect("social detail");
-    assert_eq!(social_detail.content_html.as_deref(), Some(big_html.as_str()));
-
-    // list_articles_by_ids preserves exact requested order and skips missing ids
-    let batched = db.list_articles_by_ids(&[
-        "a1".into(),
-        "missing".into(),
-        "s1".into(),
-        "a2".into(),
-    ])?;
-    let batch_ids: Vec<&str> = batched.iter().map(|a| a.id.as_str()).collect();
-    assert_eq!(batch_ids, vec!["a1", "s1", "a2"]);
-    assert!(batched[1].content_html.is_none());
-
-    // Zero-unread fast path returns empty cleanly
-    db.batch_mark_articles_read(&["a1".into(), "a2".into()])?;
-    assert!(db
-        .list_articles(None, None, None, Some("AI"), false, true, None, 20)?
-        .is_empty());
-    assert!(db
-        .list_articles(Some("personal"), None, None, None, false, true, None, 20)?
-        .is_empty());
-    // Social still has 1 unread
-    assert_eq!(
-        db.list_articles(Some("social"), None, None, None, false, true, None, 20)?
-            .len(),
-        1
-    );
     Ok(())
 }

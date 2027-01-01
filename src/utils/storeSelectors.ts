@@ -73,29 +73,21 @@ export function createKeyedRecordStore<T>(
     },
     patchMany(entries: Record<string, T | undefined>): string[] {
       const changed: string[] = [];
-      let added: string[] | null = null;
-      let removed: Set<string> | null = null;
+      let keysDirty = false;
+      const keySet = new Set(keysSignal());
       for (const [id, value] of Object.entries(entries)) {
         const s = getOrCreate(id);
-        const prev = s();
-        if (equals(prev, value)) continue;
+        if (equals(s(), value)) continue;
         s.set(value);
         changed.push(id);
         if (value === undefined) {
-          if (prev !== undefined) {
-            if (!removed) removed = new Set();
-            removed.add(id);
-          }
-        } else if (prev === undefined) {
-          if (!added) added = [];
-          added.push(id);
+          if (keySet.delete(id)) keysDirty = true;
+        } else if (!keySet.has(id)) {
+          keySet.add(id);
+          keysDirty = true;
         }
       }
-      if (added || removed) {
-        const prevKeys = keysSignal();
-        const nextKeys = removed ? prevKeys.filter((k) => !removed!.has(k)) : prevKeys;
-        keysSignal.set(added ? nextKeys.concat(added) : nextKeys);
-      }
+      if (keysDirty) keysSignal.set([...keySet]);
       return changed;
     },
     delete(id: string) {

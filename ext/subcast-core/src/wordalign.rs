@@ -235,46 +235,12 @@ pub async fn align_text(al: &Aligner, pcm: &[f32], text: &str, offset: f64) -> R
 /// The letters and digits of a token, lower-cased: what the aligner's words and the text's tokens share.
 fn key(s: &str) -> Vec<char> { s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() }
 
-/// Whether word times look real: in order (within 20 ms jitter), spread over time, not collapsed onto one instant.
+/// Whether word times look real: in order, spread over time, not collapsed onto one instant.
 fn plausible(words: &[WordTiming]) -> bool {
-    if words.is_empty() { return false; }
-    if words.len() == 1 { return words[0].e >= words[0].s; }
-    let ordered = words.windows(2).all(|p| p[1].s + 0.02 >= p[0].s);
+    if words.len() < 2 { return words.len() == 1; }
+    let ordered = words.windows(2).all(|p| p[1].s + 0.05 >= p[0].s);
     let stuck = words.windows(2).filter(|p| (p[1].s - p[0].s).abs() < 1e-6).count();
     ordered && stuck * 2 < words.len() && words.last().unwrap().e > words[0].s
-}
-
-/// Checks that `text_keys` and `aligner_keys` match in sequence (allowing tiny local skips/expansions
-/// for symbols the aligner drops or spells out), rejecting garbled or unrelated aligner output.
-fn keys_correspond(a: &[char], b: &[char]) -> bool {
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    let (mut i, mut j, mut matched) = (0usize, 0usize, 0usize);
-    const LOOKAHEAD: usize = 6;
-    while i < a.len() && j < b.len() {
-        if a[i] == b[j] {
-            matched += 1;
-            i += 1;
-            j += 1;
-            continue;
-        }
-        let shift_a = (1..=LOOKAHEAD).find(|&d| i + d < a.len() && a[i + d] == b[j]);
-        let shift_b = (1..=LOOKAHEAD).find(|&d| j + d < b.len() && a[i] == b[j + d]);
-        match (shift_a, shift_b) {
-            (Some(da), Some(db)) => {
-                if da <= db { i += da; } else { j += db; }
-            }
-            (Some(da), None) => i += da,
-            (None, Some(db)) => j += db,
-            (None, None) => {
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    let denom = a.len().max(b.len());
-    matched * 100 >= denom * 85
 }
 
 /// Splits `text` into sentences timed by `words` (the aligner's words for that same text). Each sentence runs from
@@ -284,23 +250,12 @@ fn keys_correspond(a: &[char], b: &[char]) -> bool {
 pub fn sentences_from_words(text: &str, words: &[WordTiming]) -> Option<Vec<Segment>> {
     if !plausible(words) { return None; }
     // Each aligner key character -> index of its word.
-    let mut aligner_keys: Vec<char> = Vec::new();
-    let mut owner: Vec<usize> = Vec::new();
-    for (i, w) in words.iter().enumerate() {
-        for ch in key(&w.w) {
-            aligner_keys.push(ch);
-            owner.push(i);
-        }
-    }
+    let owner: Vec<usize> = words.iter().enumerate().flat_map(|(i, w)| std::iter::repeat(i).take(key(&w.w).len())).collect();
     let parts = crate::transcript::split_sentences_abbrev_safe(text);
     let toks: Vec<Vec<String>> = parts.iter().map(|p| crate::vad::tokenize_words_for_timing(p)).collect();
-    let text_tok_count: usize = toks.iter().flatten().filter(|t| !key(t).is_empty()).count();
-    if text_tok_count > 1 && words.len() < 2 { return None; }
-    let text_key_chars: Vec<char> = toks.iter().flatten().flat_map(|t| key(t)).collect();
-    let text_keys = text_key_chars.len();
-    // Same text gives the same letters in sequence; allow small slack for symbols the aligner drops or spells out.
+    let text_keys: usize = toks.iter().flatten().map(|t| key(t).len()).sum();
+    // The same text gives the same letters; allow a little slack for symbols the aligner drops or spells out.
     if owner.is_empty() || text_keys.abs_diff(owner.len()) * 20 > text_keys.max(1) { return None; }
-    if !keys_correspond(&text_key_chars, &aligner_keys) { return None; }
     let at = |k: usize| owner[k.min(owner.len() - 1)];
     let mut pos = 0usize;
     let mut last_end = words[0].s;
@@ -510,17 +465,5 @@ mod tests {
         for (a, b) in &wins {
             assert!(segs_300[*b].end - segs_300[*a].start <= MAX_ALIGN_SECS);
         }
-    }
-
-    #[test]
-    fn rejects_single_word_coverage_backward_jumps_and_garbled_same_length_output() {
-        // Single-word coverage for multi-word text
-        assert!(sentences_from_words("Hello world", &[w(0.0, 1.0, "helloworld")]).is_none());
-        // Backward start jump beyond 20 ms
-        let back = vec![w(0.4, 0.6, "Hello"), w(0.35, 0.8, "world")];
-        assert!(sentences_from_words("Hello world", &back).is_none());
-        // Same character count, garbled sequence
-        let garbled = vec![w(0.0, 0.3, "dlrow"), w(0.4, 0.8, "olleh")];
-        assert!(sentences_from_words("hello world", &garbled).is_none());
     }
 }

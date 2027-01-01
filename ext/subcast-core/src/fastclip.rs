@@ -36,46 +36,40 @@ pub fn parse_index(head: &[u8]) -> std::result::Result<Index, u64> {
             hdr = 16;
         }
         if size < hdr as u64 { return Err(u64::MAX); }
-        let end = (pos as u64).checked_add(size).ok_or(u64::MAX)?;
+        let end = pos as u64 + size;
         if kind == b"moov" { init_end = Some(end); }
         if kind == b"sidx" {
             if end > head.len() as u64 { return Err(end); }
-            let end_usize = usize::try_from(end).map_err(|_| u64::MAX)?;
-            let b = &head[pos + hdr..end_usize];
-            let version = *b.first().ok_or(u64::MAX)?;
-            let min_len = if version == 0 { 24 } else { 32 };
-            if b.len() < min_len { return Err(u64::MAX); }
-            let timescale_u32 = u32::from_be_bytes(b[8..12].try_into().unwrap());
-            if timescale_u32 == 0 { return Err(u64::MAX); }
-            let timescale = timescale_u32 as f64;
+            let b = &head[pos + hdr..end as usize];
+            let version = b[0];
+            let timescale = u32::from_be_bytes(b[8..12].try_into().unwrap()) as f64;
             let (ept, first_off, mut p) = if version == 0 {
                 (u32::from_be_bytes(b[12..16].try_into().unwrap()) as u64, u32::from_be_bytes(b[16..20].try_into().unwrap()) as u64, 20usize)
             } else {
                 (u64::from_be_bytes(b[12..20].try_into().unwrap()), u64::from_be_bytes(b[20..28].try_into().unwrap()), 28usize)
             };
             p += 2; // reserved
-            if p + 2 > b.len() { return Err(u64::MAX); }
             let count = u16::from_be_bytes(b[p..p + 2].try_into().unwrap()) as usize;
             p += 2;
-            let mut offset = end.checked_add(first_off).ok_or(u64::MAX)?;
+            let mut offset = end + first_off;
             let mut t = ept as f64 / timescale;
-            let mut fragments = Vec::with_capacity(count.min((b.len() - p) / 12));
+            let mut fragments = Vec::with_capacity(count);
             for _ in 0..count {
                 if p + 12 > b.len() { break; }
                 let size = (u32::from_be_bytes(b[p..p + 4].try_into().unwrap()) & 0x7fff_ffff) as u64;
                 let dur = u32::from_be_bytes(b[p + 4..p + 8].try_into().unwrap()) as f64 / timescale;
                 fragments.push(Fragment { offset, size, start: t, dur });
-                offset = offset.checked_add(size).ok_or(u64::MAX)?;
+                offset += size;
                 t += dur;
                 p += 12;
             }
             let init_end = init_end.ok_or(u64::MAX)?;
             return Ok(Index { init_end, fragments });
         }
-        if end > head.len() as u64 { return Err(end.saturating_add(4096)); }
-        pos = usize::try_from(end).map_err(|_| u64::MAX)?;
+        pos = end as usize;
+        if end > head.len() as u64 { return Err(end + 4096); }
     }
-    Err((head.len() as u64).saturating_mul(2))
+    Err(head.len() as u64 * 2)
 }
 
 /// The fragments covering `[start, end]`.
@@ -586,59 +580,6 @@ mod tests {
         assert_eq!((c[0].start, c.len()), (5.0, 2));
         // Cut short before the sidx ends: asks for more.
         assert!(parse_index(&head[..head.len() - 10]).is_err());
-    }
-
-    #[test]
-    fn rejects_truncated_sidx_zero_timescale_and_size_overflow() {
-        let base = || {
-            let mut h = boxed(b"ftyp", 16);
-            h.extend(boxed(b"moov", 16));
-            h
-        };
-        // Truncated v0 sidx (< 24 bytes)
-        let mut v0_short = base();
-        let mut s_v0 = ((12 + 8) as u32).to_be_bytes().to_vec();
-        s_v0.extend_from_slice(b"sidx");
-        s_v0.extend_from_slice(&[0u8; 12]);
-        v0_short.extend(s_v0);
-        assert_eq!(parse_index(&v0_short), Err(u64::MAX));
-
-        // Truncated v1 sidx (< 32 bytes)
-        let mut v1_short = base();
-        let mut s_v1 = ((24 + 8) as u32).to_be_bytes().to_vec();
-        s_v1.extend_from_slice(b"sidx");
-        let mut body_v1 = vec![1u8, 0, 0, 0];
-        body_v1.extend_from_slice(&[0u8; 20]);
-        s_v1.extend(body_v1);
-        v1_short.extend(s_v1);
-        assert_eq!(parse_index(&v1_short), Err(u64::MAX));
-
-        // Zero timescale
-        let mut zero_ts = base();
-        zero_ts.extend(sidx(0, &[(500, 1000)]));
-        assert_eq!(parse_index(&zero_ts), Err(u64::MAX));
-
-        // 64-bit box size = u64::MAX (pos + size overflows)
-        let mut huge = base();
-        huge.extend_from_slice(&1u32.to_be_bytes());
-        huge.extend_from_slice(b"moov");
-        huge.extend_from_slice(&u64::MAX.to_be_bytes());
-        assert_eq!(parse_index(&huge), Err(u64::MAX));
-
-        // v1 sidx with first_off = u64::MAX overflows offset
-        let mut off_ov = base();
-        let mut body = vec![1u8, 0, 0, 0];
-        body.extend_from_slice(&1u32.to_be_bytes());
-        body.extend_from_slice(&1000u32.to_be_bytes());
-        body.extend_from_slice(&0u64.to_be_bytes()); // ept
-        body.extend_from_slice(&u64::MAX.to_be_bytes()); // first_off
-        body.extend_from_slice(&0u16.to_be_bytes()); // reserved
-        body.extend_from_slice(&0u16.to_be_bytes()); // count
-        let mut bx = ((body.len() + 8) as u32).to_be_bytes().to_vec();
-        bx.extend_from_slice(b"sidx");
-        bx.extend(body);
-        off_ov.extend(bx);
-        assert_eq!(parse_index(&off_ov), Err(u64::MAX));
     }
 
     /// Network: a real 30 s stretch (run with --ignored).

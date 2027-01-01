@@ -580,25 +580,6 @@ export const sipApi = {
       payload
     ),
 
-  batchUpdateMediaShows: (payload: { ids: string[]; group?: string }) =>
-    rpc<{
-      ok: boolean;
-      showGroups: Record<string, string>;
-      shows: MediaShow[];
-      folders: string[];
-      folderParents?: Record<string, string>;
-    }>("/media/shows/batch-update", payload),
-
-  batchDeleteMediaShows: (payload: { ids: string[] }) =>
-    rpc<{
-      ok: boolean;
-      shows: MediaShow[];
-      showGroups: Record<string, string>;
-      folders: string[];
-      folderParents?: Record<string, string>;
-      failedIds: string[];
-    }>("/media/shows/batch-delete", payload),
-
   importOpml: (xml: string) =>
     rpc<{
       added: number;
@@ -2496,14 +2477,6 @@ export const sipApi = {
       id,
       group,
     }),
-
-  batchUpdateObsidianSources: (payload: { ids: string[]; group?: string }) =>
-    rpc<{
-      ok: boolean;
-      obsidianSources: ObsidianSource[];
-      folders: string[];
-      folderParents?: Record<string, string>;
-    }>("/obsidian/sources/batch-update", payload),
 
   deleteObsidianSource: (id: string) =>
     rpc<{ sources: ObsidianSource[] }>("/obsidian/source/delete", { id }),

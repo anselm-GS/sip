@@ -16,8 +16,7 @@ export const xSyncing = signal(false);
 export const xDeleteDialogTarget = signal<RssArticle | null>(null);
 
 let statusRequest = 0;
-let watcherTimer: ReturnType<typeof setTimeout> | null = null;
-let watcherInitialized = false;
+let watcherTimer: ReturnType<typeof setInterval> | null = null;
 let lastApiAutoSyncAt = 0;
 
 export async function refreshXStatus(includeTombstones = false): Promise<XBookmarksStatus | null> {
@@ -49,38 +48,19 @@ export async function loadXTombstones(): Promise<XTombstone[]> {
 }
 
 export function startXBookmarksWatcher(onCountChanged?: () => void) {
-  if (watcherInitialized) return;
-  watcherInitialized = true;
+  if (watcherTimer) return;
   let inFlight = false;
+  let idleTick = 0;
   let lastKnownSyncedAt = 0;
-
-  const isDisconnected = () => {
-    const st = xStatus();
-    if (!st) return false;
-    return (st.accounts?.length ?? 0) === 0 && !st.apiConnected && !st.nativeXConnected;
-  };
-
-  const clearWatcherTimer = () => {
-    if (watcherTimer) {
-      clearTimeout(watcherTimer);
-      watcherTimer = null;
+  const checkNow = async (force = false) => {
+    if (inFlight) return;
+    const isActive = lifecycle() === "active";
+    if (!force && !isActive) {
+      idleTick++;
+      if (idleTick % 2 !== 0) return; // Poll every 8s when side-by-side with Chrome
+    } else {
+      idleTick = 0;
     }
-  };
-
-  const scheduleNext = () => {
-    clearWatcherTimer();
-    if (lifecycle() !== "active") {
-      return;
-    }
-    const delay = isDisconnected() ? 60_000 : 4_000;
-    watcherTimer = setTimeout(() => {
-      watcherTimer = null;
-      void runAndSchedule();
-    }, delay);
-  };
-
-  const checkNow = async () => {
-    if (inFlight || lifecycle() !== "active") return;
     inFlight = true;
     try {
       const prev = xBookmarkCount();
@@ -99,7 +79,7 @@ export function startXBookmarksWatcher(onCountChanged?: () => void) {
         onCountChanged();
       }
       // Optional background Official X API v2 incremental sync (only while active)
-      if (lifecycle() === "active" && st.apiConnected && st.settings.apiAutoSync && !xSyncing()) {
+      if (isActive && st.apiConnected && st.settings.apiAutoSync && !xSyncing()) {
         const intervalMs = Math.max(5, st.settings.apiSyncIntervalMin || 30) * 60_000;
         if (Date.now() - lastApiAutoSyncAt >= intervalMs) {
           lastApiAutoSyncAt = Date.now();
@@ -121,27 +101,12 @@ export function startXBookmarksWatcher(onCountChanged?: () => void) {
       inFlight = false;
     }
   };
-
-  const runAndSchedule = async () => {
-    clearWatcherTimer();
-    await checkNow();
-    scheduleNext();
-  };
-
   effect(() => {
     if (lifecycle() === "active") {
-      void runAndSchedule();
-    } else {
-      clearWatcherTimer();
+      void checkNow(true);
     }
   });
-
-  let wasDisconnected = isDisconnected();
-  effect(() => {
-    const disconnected = isDisconnected();
-    if (wasDisconnected && !disconnected && lifecycle() === "active") {
-      scheduleNext();
-    }
-    wasDisconnected = disconnected;
-  });
+  watcherTimer = setInterval(() => {
+    void checkNow(false);
+  }, 4_000);
 }

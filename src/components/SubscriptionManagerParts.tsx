@@ -78,7 +78,6 @@ export function FilterChip(p: {
 
 export function RowGroupPicker(p: {
   current: string;
-  groupLabel?: () => string;
   select: (name: string) => void;
   onNewFolder: () => void;
 }) {
@@ -110,7 +109,6 @@ export function RowGroupPicker(p: {
       variant="secondary"
       icon={ChevronDown}
       label={() => {
-        if (p.groupLabel) return p.groupLabel();
         const display = formatFolderPathLabel(p.current, folderParents());
         if (!display) return "未分组";
         return Array.from(display).length > 10
@@ -124,7 +122,6 @@ export function RowGroupPicker(p: {
 
 export interface SubscriptionRowProps {
   row: () => UnifiedSubRow;
-  groupLabel?: () => string;
   isChecked: () => boolean;
   isEditing: () => boolean;
   isRemoving: () => boolean;
@@ -265,7 +262,6 @@ export function SubscriptionRow(p: SubscriptionRowProps) {
                   </If>
                   <RowGroupPicker
                     current={p.row().group}
-                    groupLabel={p.groupLabel}
                     select={(name) => p.onMoveGroup(p.row(), name)}
                     onNewFolder={() =>
                       subscriptionActionState.set({

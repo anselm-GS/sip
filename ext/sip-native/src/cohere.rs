@@ -683,25 +683,7 @@ async fn run_cohere_worker(
             }
         }
     }
-    let exit_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-    let status = loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill().await;
-            errtail.abort();
-            return Err(anyhow::anyhow!("已取消"));
-        }
-        let remain = exit_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remain.is_zero() {
-            let _ = child.kill().await;
-            errtail.abort();
-            return Err(anyhow::anyhow!("转写进程退出超时，已终止"));
-        }
-        let tick = remain.min(std::time::Duration::from_millis(200));
-        tokio::select! {
-            res = child.wait() => break res?,
-            _ = tokio::time::sleep(tick) => {}
-        }
-    };
+    let status = child.wait().await?;
     let tail = errtail.await.unwrap_or_default();
     if let Some(e) = error {
         return Err(anyhow::anyhow!(e));

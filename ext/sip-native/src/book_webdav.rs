@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on webdav_client::WebDavClient, book_db::{BookDb, BookItem, BookBookmark, BookChatSession, sha256_bytes, supported_book_format}, rss_db::{RssDb, HighlightItem}, state::SipState, chrono, serde_json
- * [OUTPUT]: 上次失败时跳过旧索引快查。合并时保留等待网络期间的本机改动。发现已有私人目录。切换目标时重置设备摘要与新增授权。书页按设备交换。换目录撤销授权。播客听读随云盘同步，换目录清除授权。全部 book_db 锁作用域收敛防重入死锁，远端书籍下载切换为 get_to_file_hashed 增量校验流式落盘。exports WebDavConfig, WebDavStatus, WebDavSyncReport, webdav_get_status, webdav_get_status_with_detect, webdav_save_config, webdav_test_connection, webdav_sync_now, ensure_book_downloaded, and core merge/sync engine
+ * [OUTPUT]: 上次失败时跳过旧索引快查。合并时保留等待网络期间的本机改动。发现已有私人目录。切换目标时重置设备摘要与新增授权。书页按设备交换。换目录撤销授权。播客听读随云盘同步，换目录清除授权。exports WebDavConfig, WebDavStatus, WebDavSyncReport, webdav_get_status, webdav_get_status_with_detect, webdav_save_config, webdav_test_connection, webdav_sync_now, ensure_book_downloaded, and core merge/sync engine
  * [POS]: 换目录时撤销快捷提示词授权。启用时单独检查移动端副本。Bidirectional WebDAV book library synchronization engine syncing books, covers, progress, bookmarks, highlights, AI chats, and drafts with zero-conflict semantic merging and on-demand cloud downloads
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -900,12 +900,8 @@ pub async fn webdav_import_remote_items(
             continue;
         };
 
-        let existing_by_path = {
-            let db = state.book_db.lock();
-            let _ = db.clear_tombstone("book", &rel_path);
-            db.find_by_remote_path(&rel_path)?
-        };
-        if let Some(existing) = existing_by_path {
+        let _ = state.book_db.lock().clear_tombstone("book", &rel_path);
+        if let Some(existing) = state.book_db.lock().find_by_remote_path(&rel_path)? {
             let ready = if should_download && existing.sync_status == "cloud_only" {
                 download_book_binary(state, &transport, &existing).await?
             } else {
@@ -916,42 +912,37 @@ pub async fn webdav_import_remote_items(
         }
 
         if should_download {
-            let books_dir = { state.book_db.lock().books_dir() };
-            std::fs::create_dir_all(&books_dir)?;
-            let temp = tempfile::tempdir_in(&books_dir)?;
-            let tmp_path = temp.path().join("download");
-            let Some(dl) = transport
-                .get_to_file_hashed(&rel_path, &tmp_path, None, None)
-                .await?
-            else {
+            let Some((bytes, _)) = transport.get_bytes(&rel_path).await? else {
                 continue;
             };
-            let hash = dl.sha256;
-            let existing_by_hash = { state.book_db.lock().find_by_hash(&hash)? };
-            if let Some(existing) = existing_by_hash {
-                let refreshed = {
-                    let db = state.book_db.lock();
-                    db.update_book_sync_fields(
-                        &existing.id,
-                        "synced",
-                        &rel_path,
-                        None,
-                        None,
-                        None,
-                    )?;
-                    db.get_book(&existing.id)?.unwrap_or(existing)
-                };
+            let hash = sha256_bytes(&bytes);
+            if let Some(existing) = state.book_db.lock().find_by_hash(&hash)? {
+                state.book_db.lock().update_book_sync_fields(
+                    &existing.id,
+                    "synced",
+                    &rel_path,
+                    None,
+                    None,
+                    None,
+                )?;
+                let refreshed = state
+                    .book_db
+                    .lock()
+                    .get_book(&existing.id)?
+                    .unwrap_or(existing);
                 imported.push(refreshed);
                 continue;
             }
+            let books_dir = state.book_db.lock().books_dir();
+            std::fs::create_dir_all(&books_dir)?;
             let target = choose_local_book_path(&books_dir, &file_name, fmt, &hash);
-            std::fs::rename(&tmp_path, &target)?;
+            std::fs::write(&target, &bytes)?;
             let book = BookItem {
                 id: format!("book:dav:{}", &hash[..12.min(hash.len())]),
                 file_path: target.to_string_lossy().to_string(),
                 file_name: file_name.clone(),
                 format: fmt.to_string(),
-                file_size: dl.size,
+                file_size: bytes.len() as i64,
                 file_hash: hash,
                 title: file_stem_title(&file_name),
                 author: String::new(),
@@ -982,9 +973,7 @@ pub async fn webdav_import_remote_items(
                 meta_updated_at: now,
                 serial_meta: None,
             };
-            {
-                state.book_db.lock().upsert_book(&book)?;
-            }
+            state.book_db.lock().upsert_book(&book)?;
             imported.push(book);
         } else {
             let path_hash = sha256_bytes(rel_path.as_bytes());
@@ -1529,17 +1518,11 @@ async fn run_books_sync_phase(
             };
 
             let (file_path, sync_status) = if !cfg.on_demand_download && !entry.remote_path.is_empty() {
-                let books_dir = { state.book_db.lock().books_dir() };
-                std::fs::create_dir_all(&books_dir)?;
-                let temp = tempfile::tempdir_in(&books_dir)?;
-                let tmp_path = temp.path().join("download");
-                let expected_size = (entry.file_size > 0).then_some(entry.file_size);
-                if let Some(_dl) = client
-                    .get_to_file_hashed(&entry.remote_path, &tmp_path, Some(&hash), expected_size)
-                    .await?
-                {
+                if let Some((bytes, _)) = client.get_bytes(&entry.remote_path).await? {
+                    let books_dir = state.book_db.lock().books_dir();
+                    std::fs::create_dir_all(&books_dir)?;
                     let target = choose_local_book_path(&books_dir, &entry.file_name, &entry.format, &hash);
-                    std::fs::rename(&tmp_path, &target)?;
+                    std::fs::write(&target, &bytes)?;
                     report.downloaded_books += 1;
                     (target.to_string_lossy().to_string(), "synced".to_string())
                 } else {
@@ -1636,40 +1619,31 @@ async fn run_books_sync_phase(
                 if remote_index.deleted_books.contains_key(&entry.rel_path) {
                     continue;
                 }
-                let already_by_path = {
-                    state
-                        .book_db
-                        .lock()
-                        .find_by_remote_path(&entry.rel_path)?
-                        .is_some()
-                };
-                if already_by_path {
+                if state
+                    .book_db
+                    .lock()
+                    .find_by_remote_path(&entry.rel_path)?
+                    .is_some()
+                {
                     continue;
                 }
 
                 if !cfg.on_demand_download {
-                    let books_dir = { state.book_db.lock().books_dir() };
-                    std::fs::create_dir_all(&books_dir)?;
-                    let temp = tempfile::tempdir_in(&books_dir)?;
-                    let tmp_path = temp.path().join("download");
-                    let expected_size = (entry.size > 0).then_some(entry.size);
-                    if let Some(dl) = client
-                        .get_to_file_hashed(&entry.rel_path, &tmp_path, None, expected_size)
-                        .await?
-                    {
-                        let hash = dl.sha256;
-                        let hash_exists = { state.book_db.lock().find_by_hash(&hash)?.is_some() };
-                        if !hash_exists {
+                    if let Some((bytes, _)) = client.get_bytes(&entry.rel_path).await? {
+                        let hash = sha256_bytes(&bytes);
+                        if state.book_db.lock().find_by_hash(&hash)?.is_none() {
+                            let books_dir = state.book_db.lock().books_dir();
+                            std::fs::create_dir_all(&books_dir)?;
                             let target =
                                 choose_local_book_path(&books_dir, &entry.name, fmt, &hash);
-                            std::fs::rename(&tmp_path, &target)?;
+                            std::fs::write(&target, &bytes)?;
                             let title = file_stem_title(&entry.name);
                             let book = BookItem {
                                 id: format!("book:dav:{}", &hash[..12.min(hash.len())]),
                                 file_path: target.to_string_lossy().to_string(),
                                 file_name: entry.name.clone(),
                                 format: fmt.to_string(),
-                                file_size: dl.size,
+                                file_size: bytes.len() as i64,
                                 file_hash: hash.clone(),
                                 title: title.clone(),
                                 author: String::new(),
@@ -1700,9 +1674,7 @@ async fn run_books_sync_phase(
                                 meta_updated_at: now,
                                 serial_meta: None,
                             };
-                            {
-                                state.book_db.lock().upsert_book(&book)?;
-                            }
+                            state.book_db.lock().upsert_book(&book)?;
                             let st = collect_local_book_state(state, &book)?;
                             client
                                 .put_bytes(
@@ -1718,7 +1690,7 @@ async fn run_books_sync_phase(
                                     remote_path: entry.rel_path.clone(),
                                     file_name: entry.name.clone(),
                                     format: fmt.to_string(),
-                                    file_size: dl.size,
+                                    file_size: bytes.len() as i64,
                                     title,
                                     author: String::new(),
                                     language: String::new(),
@@ -2293,8 +2265,7 @@ fn apply_merged_state_locally(
     book.reading_seconds = merged.reading_seconds;
     book.last_read_at = merged.last_read_at;
     // 等待期间继续读过这本书，保留刚写入的阅读位置。
-    let latest_local = { state.book_db.lock().get_book(&book.id)? };
-    if let Some(now) = latest_local
+    if let Some(now) = state.book_db.lock().get_book(&book.id)?
         .filter(|now| now.last_read_at > base.last_read_at && now.last_read_at > merged.last_read_at)
     {
         book.status = now.status;

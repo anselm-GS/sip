@@ -1,6 +1,6 @@
 /**
  * [INPUT]: workspaceLayout 提供伴读栏动态比例上限。MoreMenu 统一图标、文字与快捷键。knowledge 按书查询划线，按编号判定撤销目标。选文存储提供书内浮卡偏好与划线记忆色（resolveHighlightColor）。测试可替换书页画布并发送相同的消息。ReadingProgress 根据阅读偏好控制页脚文字。画布上报位置与翻页原因。backTarget 为书架时，返回原筛选与位置。首次打开从书籍详情读取金句位置。Popup 承载阅读和朗读菜单。FontPicker 提供内置、已导入与本机字体选择并通过 resolveBookWebFont 注入 WKWebView。SelectionBar 复用金句、查词与翻译。传入书页位置和朗读动作。SIP_ACCENT 提供品牌橙。depends on nsh primitives (AudioPlayer, Clipboard, WebView, WebViewRef, cleanup, computed, effect, lifecycle, signal, Text, View), Input from "nsh/base", sipApi, appStore, bookStore, BookReaderInspector, Splitter, SipButton, SipArt, textHighlights, Icons
- * [OUTPUT]: 选文时暂停外壳翻页。按朗读偏好开关正文高亮。原版 PDF 接续页码。流式书按原句复核。切换 PDF 圈选、手写、文字与擦除工具。按消息 bookId 与单调 revision 保存 PDF 批注。以 activeOpenGen 拦截旧书加载、封面、批注、OCR 与双语消息，卸载时清理 progressTimer 并发送 destroy，双语缓存限制 12 章 LRU。确认保存封面后刷新缓存。区分本地有声书、同步播放和朗读。页脚目录与顶栏搜索共用伴读栏。切书清空目录并丢弃旧书加载消息。窄窗工具栏换行。阅读区变宽或变窄时重排分页 PDF。双击和生词点击沿用已保存标签。选区快捷键指定本次动作。bookPositionLabel 为流式书保留百分比和能放下的章名。固定版式只显示页码。隐藏页脚文字时保留翻页、跳回和续读。视频单独按书籍 ID、请求 ID 读取 EPUB 当前章，不覆盖问答与选文。仅在前台激活态累计阅读秒数，顶栏阅读计时器默认隐藏（可通过 `bookAppearance.showReadingTimer` 在更多菜单或阅读设置中开关，关闭后后台仍静默累计），并在切书、窗口失活与退出阅读器时强制刷盘未落库的翻页位置与末尾阅读时长后再触发 WebDAV 同步。exports BookReaderWorkspace immersive native-shell ebook reader with embedded WKWebView book canvas (Foliate/PDF.js/TextBook), Quiet HUD, 12 themes + typography popover, anchored SelectionBar, viewport-decoupled Read-Aloud TTS pill with sentence-level CFI/PDF highlight sync, and 4-tab AI/TOC/Notes/Cards Inspector
+ * [OUTPUT]: 选文时暂停外壳翻页。按朗读偏好开关正文高亮。原版 PDF 接续页码。流式书按原句复核。切换 PDF 圈选、手写、文字与擦除工具。按书保存批注。确认保存封面后刷新缓存。区分本地有声书、同步播放和朗读。页脚目录与顶栏搜索共用伴读栏。切书清空目录并丢弃旧书加载消息。窄窗工具栏换行。阅读区变宽或变窄时重排分页 PDF。双击和生词点击沿用已保存标签。选区快捷键指定本次动作。bookPositionLabel 为流式书保留百分比和能放下的章名。固定版式只显示页码。隐藏页脚文字时保留翻页、跳回和续读。视频单独按书籍 ID、请求 ID 读取 EPUB 当前章，不覆盖问答与选文。仅在前台激活态累计阅读秒数，顶栏阅读计时器默认隐藏（可通过 `bookAppearance.showReadingTimer` 在更多菜单或阅读设置中开关，关闭后后台仍静默累计），并在切书、窗口失活与退出阅读器时强制刷盘未落库的翻页位置与末尾阅读时长后再触发 WebDAV 同步。exports BookReaderWorkspace immersive native-shell ebook reader with embedded WKWebView book canvas (Foliate/PDF.js/TextBook), Quiet HUD, 12 themes + typography popover, anchored SelectionBar, viewport-decoupled Read-Aloud TTS pill with sentence-level CFI/PDF highlight sync, and 4-tab AI/TOC/Notes/Cards Inspector
  * [POS]: Dedicated reading workspace mounted inside SipShell when activeChannel().mode === "book-reader"
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -226,9 +226,6 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
   let webViewRef: WebViewRef | null = null;
   let webViewReady = false;
   let openedBookId = "";
-  let openGenCounter = 0;
-  let activeOpenGen = 0;
-  const markupRevisions = new Map<string, { gen: number; rev: number }>();
   let progressTimer: ReturnType<typeof setTimeout> | null = null;
   let sessionTickTimer: ReturnType<typeof setInterval> | null = null;
   let activeSessionMeta: {
@@ -482,25 +479,7 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
   }
   const bilingualOn = signal(false);
   const bilingualBusy = signal(false);
-  const BILINGUAL_CACHE_MAX = 12;
   const bilingualCache = new Map<string, Array<{ idx: number; zh: string }>>();
-  function getBilingualCache(key: string) {
-    const val = bilingualCache.get(key);
-    if (val !== undefined) {
-      bilingualCache.delete(key);
-      bilingualCache.set(key, val);
-    }
-    return val;
-  }
-  function setBilingualCache(key: string, val: Array<{ idx: number; zh: string }>) {
-    if (bilingualCache.has(key)) bilingualCache.delete(key);
-    bilingualCache.set(key, val);
-    while (bilingualCache.size > BILINGUAL_CACHE_MAX) {
-      const oldest = bilingualCache.keys().next().value;
-      if (oldest === undefined) break;
-      bilingualCache.delete(oldest);
-    }
-  }
   let canvas:ViewRef|undefined;
   const activeHighlight = signal<{ id: string; rect: SelectionPayload["rect"] } | null>(null);
   const activeHighlightBounds = signal<Bounds | null>(null);
@@ -857,7 +836,6 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
     pdfMarkupCanUndo.set(false);
     pdfMarkupCanRedo.set(false);
     openedBookId = d.book.id;
-    activeOpenGen = ++openGenCounter;
     activeSessionMeta = {
       id: d.book.id,
       title: d.book.title,
@@ -913,7 +891,6 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
     postToCanvas({
       type: "openBook",
       bookId: d.book.id,
-      openGen: activeOpenGen,
       url: d.bookUrl,
       format: d.book.format,
       fileName: d.book.fileName,
@@ -1113,10 +1090,6 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
 
   cleanup(() => {
     pdfTranslationManager.cancel({ all: true });
-    if (progressTimer) {
-      clearTimeout(progressTimer);
-      progressTimer = null;
-    }
     if (sessionTickTimer) clearInterval(sessionTickTimer);
     if (aiContextTimer) clearTimeout(aiContextTimer);
     if (memoryDwellTimer) {
@@ -1134,7 +1107,6 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
     }
     clearTimeout(resizeTimer);
     const flushJob = flushBookReadingSession(true);
-    postToCanvas({ type: "destroy" });
     ttsExtracting.set(false);
     const owner = untracked(bookTtsOwner);
     if (owner) sipTts.detachCallbacks(owner);
@@ -1144,17 +1116,6 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
       scheduleWebDavAutoSync(4000);
     }
   });
-
-  function matchesActiveBook(msg: Record<string, unknown>, requireBookId = false): boolean {
-    if (msg.openGen !== undefined && Number(msg.openGen) !== activeOpenGen) {
-      return false;
-    }
-    const activeId = book()?.id || openedBookId;
-    if (msg.bookId !== undefined && msg.bookId !== null && String(msg.bookId) !== "") {
-      return Boolean(activeId) && String(msg.bookId) === activeId;
-    }
-    return !requireBookId;
-  }
 
   // ── Handle WebView Canvas Messages ─────────────────────────────────────────
   function handleWebViewMessage(e: { data: string }) {
@@ -1171,7 +1132,6 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
       return;
     }
     if (type === "mediaOverlayReady") {
-      if (!matchesActiveBook(msg)) return;
       const avail = Boolean(msg.available);
       smilAvailable.set(avail);
       smilPlaying.set(false);
@@ -1180,16 +1140,15 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
       return;
     }
     if (type === "mediaOverlayState") {
-      if (!matchesActiveBook(msg)) return;
       smilAvailable.set(Boolean(msg.available));
       smilPlaying.set(Boolean(msg.playing));
       if (typeof msg.rate === "number" && msg.rate > 0) smilRate.set(msg.rate);
       smilError.set(typeof msg.error === "string" && msg.error ? msg.error : null);
       return;
     }
-    if(type==="resumeMiss" && msg.bookId===book()?.id){if(!matchesActiveBook(msg))return;notify(t("readerV2.miss"));return}
+    if(type==="resumeMiss" && msg.bookId===book()?.id){notify(t("readerV2.miss"));return}
     if (type === "bookLoaded") {
-      if (!matchesActiveBook(msg)) return;
+      if (msg.bookId && msg.bookId !== book()?.id) return;
       bookAudioState.set(activeBookDetail()?.audioState ?? null);
       isPdf.set(Boolean(msg.isPdf));
       toc.set(Array.isArray(msg.toc) ? (msg.toc as BookTocItem[]) : []);
@@ -1199,11 +1158,10 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
       if (fixedPages() && pc > 0) totalPages.set(pc);
       loadedBookId.set(openedBookId);
       const b = book();
-      const loadOpenGen = activeOpenGen;
       if(b?.fileHash){
         const turn=++readerMoves;
         void sipApi.readerPoint({book:b.fileHash}).then(saved=>{
-          if(!saved?.point||saved.local||turn!==readerMoves||book()?.id!==b.id||loadOpenGen!==activeOpenGen||saved.point.stamp<=b.lastReadAt)return;
+          if(!saved?.point||saved.local||turn!==readerMoves||book()?.id!==b.id||saved.point.stamp<=b.lastReadAt)return;
           const x=saved.point;
           if(isPdf() && x.page>0 && x.page<=totalPages())jumpTo({page:x.page,saveReturnPoint:true});
           else if(!isPdf()&&x.quote.trim().length>=6)postToCanvas({type:"resumeQuote",bookId:b.id,quote:x.quote});
@@ -1220,9 +1178,7 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
         const coverUrl = typeof msg.coverDataUrl === "string" ? msg.coverDataUrl : "";
         if (!b.coverPath && coverUrl.startsWith("data:image/")) {
           void sipApi.saveBookCover(b.id, coverUrl).then((res) => {
-            if (res?.ok && book()?.id === b.id && loadOpenGen === activeOpenGen) {
-              coverCacheBust.update((n) => n + 1);
-            }
+            if (res?.ok) coverCacheBust.update((n) => n + 1);
           });
         }
       }
@@ -1232,11 +1188,9 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
         void sipApi
           .getBookPdfMarkup(b.id)
           .then((res) => {
-            if (book()?.id !== b.id || loadOpenGen !== activeOpenGen) return;
+            if (book()?.id !== b.id) return;
             postToCanvas({
               type: "loadPdfMarkup",
-              bookId: b.id,
-              openGen: loadOpenGen,
               strokes: res.strokes ?? [],
               textBoxes: res.textBoxes ?? [],
             });
@@ -1249,7 +1203,7 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
       return;
     }
     if (type === "relocate") {
-      if (!matchesActiveBook(msg)) return;
+      if(msg.bookId && msg.bookId!==book()?.id)return;
       const cfi = String(msg.cfi || "");
       const frac = Number(msg.fraction || 0);
       const pg = Number(msg.page || 1);
@@ -1448,29 +1402,18 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
       return;
     }
     if (type === "pdfMarkupSave") {
-      // Persist using the message's own bookId (never blindly against a newly switched activeBookId).
-      const targetBookId = typeof msg.bookId === "string" ? msg.bookId.trim() : "";
-      if (!targetBookId) return;
-      const gen = msg.openGen !== undefined ? Number(msg.openGen) : activeOpenGen;
-      const rev = msg.revision !== undefined ? Number(msg.revision) : NaN;
-      if (Number.isFinite(gen) && Number.isFinite(rev)) {
-        const prev = markupRevisions.get(targetBookId);
-        if (prev && (gen < prev.gen || (gen === prev.gen && rev < prev.rev))) {
-          return;
-        }
-        markupRevisions.set(targetBookId, { gen, rev });
-      }
+      const b = book();
+      if (!b) return;
       const state: PdfMarkupState = {
         strokes: Array.isArray(msg.strokes) ? (msg.strokes as PdfMarkupState["strokes"]) : [],
         textBoxes: Array.isArray(msg.textBoxes) ? (msg.textBoxes as PdfMarkupState["textBoxes"]) : [],
       };
-      void sipApi.saveBookPdfMarkup(targetBookId, state).catch((e) => {
+      void sipApi.saveBookPdfMarkup(b.id, state).catch((e) => {
         notify(`保存 PDF 涂画/文字批注失败：${String(e)}`, "error");
       });
       return;
     }
     if (type === "pdfMarkupMeta") {
-      if (!matchesActiveBook(msg)) return;
       pdfMarkupCanUndo.set(Boolean(msg.canUndo));
       pdfMarkupCanRedo.set(Boolean(msg.canRedo));
       return;
@@ -1671,7 +1614,6 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
       return;
     }
     if (type === "bilingualRequest") {
-      if (!matchesActiveBook(msg)) return;
       const sectionKey = String(msg.sectionKey || "");
       const paras = Array.isArray(msg.paragraphs) ? (msg.paragraphs as Array<{ idx: number; text: string }>) : [];
       const b = book();
@@ -1679,9 +1621,8 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
         bilingualBusy.set(false);
         return;
       }
-      const reqOpenGen = activeOpenGen;
       const cacheKey = `${b.id}:${sectionKey}`;
-      const cached = getBilingualCache(cacheKey);
+      const cached = bilingualCache.get(cacheKey);
       if (cached) {
         postToCanvas({ type: "applyBilingualTranslations", sectionKey, translations: cached });
         bilingualBusy.set(false);
@@ -1700,25 +1641,20 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
             const zh = (trs[i] || "").trim();
             if (zh) mapped.push({ idx: paras[i].idx, zh });
           }
-          setBilingualCache(cacheKey, mapped);
-          if (bilingualOn() && reqOpenGen === activeOpenGen && book()?.id === b.id) {
+          bilingualCache.set(cacheKey, mapped);
+          if (bilingualOn()) {
             postToCanvas({ type: "applyBilingualTranslations", sectionKey, translations: mapped });
           }
         })
         .catch(() => {
-          if (reqOpenGen === activeOpenGen && book()?.id === b.id) {
-            notify("本章双语翻译暂不可用，请稍后重试", "error");
-          }
+          notify("本章双语翻译暂不可用，请稍后重试", "error");
         })
         .finally(() => {
-          if (reqOpenGen === activeOpenGen && book()?.id === b.id) {
-            bilingualBusy.set(false);
-          }
+          bilingualBusy.set(false);
         });
       return;
     }
     if (type === "bilingualReady") {
-      if (!matchesActiveBook(msg)) return;
       bilingualBusy.set(false);
       return;
     }
@@ -1804,9 +1740,8 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
       return;
     }
     if (type === "memoryPageReady") {
-      if (!matchesActiveBook(msg)) return;
       const b = book();
-      if (!b) return;
+      if (!b || (msg.bookId && String(msg.bookId) !== b.id)) return;
       const text = String(msg.text || "").trim();
       if (text.length < 80) return;
       const pg = Number(msg.page || currentPage() || 1);
@@ -1838,7 +1773,6 @@ export function BookReaderWorkspace(props: { canvasComponent?: (props: WebViewPr
       return;
     }
     if (type === "aiContextReady") {
-      if (!matchesActiveBook(msg)) return;
       const text = String(msg.text || "");
       const kind = (msg.kind as BookAiContextState["kind"]) || "page";
       const nextCtx: BookAiContextState | null = text.trim()

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on reqwest, roxmltree, base64, urlencoding, tokio, anyhow, dirs, serde
- * [OUTPUT]: 限制检查回执为 4 KB。书籍流式传输与设备目录拒绝链接。听读域检查链接和下载上限。新增 get_to_file_hashed 增量 SHA-256 校验流式下载与临时文件原子落盘。exports WebDavClient, LocalSyncClient, SyncTransport, VerifiedDownload, DetectedCloudFolder, detect_cloud_folders, WebDavEntry, WebDavHead, WebDavTestResult
+ * [OUTPUT]: 限制检查回执为 4 KB。书籍流式传输与设备目录拒绝链接。听读域检查链接和下载上限。exports WebDavClient, LocalSyncClient, SyncTransport, DetectedCloudFolder, detect_cloud_folders, WebDavEntry, WebDavHead, WebDavTestResult
  * [POS]: Unified transport layer for ext/sip-native book cloud synchronization supporting both RFC 4918 WebDAV and zero-config local cloud drive folders (iCloud / Nutstore Desktop / OneDrive / Dropbox)
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -36,66 +36,6 @@ pub struct WebDavTestResult {
     pub latency_ms: u64,
     pub root_created: bool,
     pub entries: Vec<WebDavEntry>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedDownload {
-    pub etag: Option<String>,
-    pub sha256: String,
-    pub size: i64,
-}
-
-static DOWNLOAD_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn make_download_staging_path(dest_path: &Path) -> PathBuf {
-    let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let name = dest_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("download");
-    dest_path.with_file_name(format!(".{name}.sip_dl_{}_{}_{seq}", std::process::id(), nanos))
-}
-
-fn check_download_integrity(
-    actual_sha256: &str,
-    actual_size: i64,
-    expected_hash: Option<&str>,
-    expected_size: Option<i64>,
-) -> Result<()> {
-    if let Some(es) = expected_size.filter(|s| *s > 0) {
-        if actual_size != es {
-            return Err(anyhow!("下载文件大小不一致（期望 {es}，实际 {actual_size}）"));
-        }
-    }
-    if let Some(eh) = expected_hash.map(str::trim).filter(|s| !s.is_empty()) {
-        if !actual_sha256.eq_ignore_ascii_case(eh) {
-            return Err(anyhow!("下载文件校验和不匹配，请重新同步"));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn hash_file_streaming(path: &Path) -> Result<(String, i64)> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0i64;
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as i64;
-    }
-    Ok((hex::encode(hasher.finalize()), total))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -761,109 +701,6 @@ impl LocalSyncClient {
         std::fs::rename(&tmp_path, dest_path)?;
         Ok(Some(Some(Self::meta_etag(&meta))))
     }
-
-    pub fn get_to_file_hashed(
-        &self,
-        rel_path: &str,
-        dest_path: &Path,
-        expected_hash: Option<&str>,
-        expected_size: Option<i64>,
-    ) -> Result<Option<VerifiedDownload>> {
-        let p = self.resolve_rel(rel_path);
-        let has_placeholder = placeholder_path_for(&p).is_some_and(|ph| ph.is_file());
-        if !p.is_file() && !has_placeholder {
-            return Ok(None);
-        }
-        if let Some(parent) = dest_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp_path = make_download_staging_path(dest_path);
-        #[cfg(target_os = "macos")]
-        if self.is_icloud {
-            let timeout_ms = if is_book_rel_path(rel_path) { 30_000 } else { 12_000 };
-            match macos_icloud_ffi::read_to(&p, &tmp_path, timeout_ms) {
-                Ok(true) => {
-                    let (sha256, size) = match hash_file_streaming(&tmp_path) {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            let _ = std::fs::remove_file(&tmp_path);
-                            return Err(e);
-                        }
-                    };
-                    if let Err(e) = check_download_integrity(&sha256, size, expected_hash, expected_size) {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        return Err(e);
-                    }
-                    if let Err(e) = std::fs::rename(&tmp_path, dest_path) {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        return Err(e.into());
-                    }
-                    let meta = std::fs::metadata(&p).ok();
-                    return Ok(Some(VerifiedDownload {
-                        etag: meta.as_ref().map(Self::meta_etag),
-                        sha256,
-                        size,
-                    }));
-                }
-                Ok(false) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Ok(None);
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    self.trigger_brctl_if_placeholder(&p);
-                    return Err(e);
-                }
-            }
-        }
-        if !p.is_file() {
-            return Err(anyhow!("iCloud 正在下载同步文件，请稍后重试"));
-        }
-        let meta = std::fs::metadata(&p)?;
-        if is_windows_cloud_placeholder(&meta) {
-            return Err(anyhow!("云盘正在下载同步文件，请稍后重试"));
-        }
-        let copy_res = (|| -> Result<(String, i64)> {
-            use sha2::{Digest, Sha256};
-            use std::io::{Read, Write};
-            let mut src = std::fs::File::open(&p)?;
-            let mut dst = std::fs::File::create(&tmp_path)?;
-            let mut hasher = Sha256::new();
-            let mut buf = [0u8; 64 * 1024];
-            let mut size = 0i64;
-            loop {
-                let n = src.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-                dst.write_all(&buf[..n])?;
-                size += n as i64;
-            }
-            dst.flush()?;
-            Ok((hex::encode(hasher.finalize()), size))
-        })();
-        let (sha256, size) = match copy_res {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e);
-            }
-        };
-        if let Err(e) = check_download_integrity(&sha256, size, expected_hash, expected_size) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        if let Err(e) = std::fs::rename(&tmp_path, dest_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-        Ok(Some(VerifiedDownload {
-            etag: Some(Self::meta_etag(&meta)),
-            sha256,
-            size,
-        }))
-    }
 }
 
 #[derive(Clone)]
@@ -1002,25 +839,6 @@ impl SyncTransport {
         match self {
             Self::WebDav(c) => c.get_file_streaming(rel_path, dest_path).await,
             Self::LocalFolder(c) => c.get_file_streaming(rel_path, dest_path),
-        }
-    }
-
-    pub async fn get_to_file_hashed(
-        &self,
-        rel_path: &str,
-        dest_path: &Path,
-        expected_hash: Option<&str>,
-        expected_size: Option<i64>,
-    ) -> Result<Option<VerifiedDownload>> {
-        self.listening_guard(rel_path)?;
-        match self {
-            Self::WebDav(c) => {
-                c.get_to_file_hashed(rel_path, dest_path, expected_hash, expected_size)
-                    .await
-            }
-            Self::LocalFolder(c) => {
-                c.get_to_file_hashed(rel_path, dest_path, expected_hash, expected_size)
-            }
         }
     }
 
@@ -2455,71 +2273,6 @@ impl WebDavClient {
         drop(out);
         tokio::fs::rename(&tmp_path, dest_path).await?;
         Ok(Some(etag))
-    }
-
-    /// Stream a remote file to a temp file while computing incremental SHA-256 and verifying expected hash/size before atomic rename.
-    pub async fn get_to_file_hashed(
-        &self,
-        rel_path: &str,
-        dest_path: &Path,
-        expected_hash: Option<&str>,
-        expected_size: Option<i64>,
-    ) -> Result<Option<VerifiedDownload>> {
-        use sha2::{Digest, Sha256};
-        use tokio::io::AsyncWriteExt;
-        let url = self.build_url(rel_path, false);
-        let mut resp = self.send_with_retry(Method::GET, &url, &[], None).await?;
-        let status = resp.status();
-        if status == StatusCode::NOT_FOUND || status == StatusCode::CONFLICT {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            return Err(anyhow!("流式下载 {rel_path} 失败（HTTP {}）", status.as_u16()));
-        }
-        let etag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if let Some(parent) = dest_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let tmp_path = make_download_staging_path(dest_path);
-        let stream_res = async {
-            let mut out = tokio::fs::File::create(&tmp_path).await?;
-            let mut hasher = Sha256::new();
-            let mut size = 0i64;
-            while let Some(chunk) = resp.chunk().await? {
-                hasher.update(&chunk);
-                out.write_all(&chunk).await?;
-                size += chunk.len() as i64;
-            }
-            out.flush().await?;
-            drop(out);
-            Ok::<(String, i64), anyhow::Error>((hex::encode(hasher.finalize()), size))
-        }
-        .await;
-        let (sha256, size) = match stream_res {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(e);
-            }
-        };
-        if let Err(e) = check_download_integrity(&sha256, size, expected_hash, expected_size) {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(e);
-        }
-        if let Err(e) = tokio::fs::rename(&tmp_path, dest_path).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(e.into());
-        }
-        Ok(Some(VerifiedDownload {
-            etag,
-            sha256,
-            size,
-        }))
     }
 }
 

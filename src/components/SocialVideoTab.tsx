@@ -1,10 +1,10 @@
 /**
- * [INPUT]: depends on nsh primitives (computed, effect, Image, List, signal, Text, View), nsh/base (Input), nsh/desktop (Menu), sipApi, appStore (mediaShows, notify, deleteMediaShowById, openEpisode), YouTubeLoginDialog, BilibiliLoginDialog, PlatformIcon, SipButton, SipDialog, and Icons
- * [OUTPUT]: 重新登录与退出账号分组显示。exports SocialVideoTab unified Settings › 社交平台 tab for YouTube and Bilibili (account connection, one-click subscription/following import, virtualized inline subscription & import lists with computed subscribedFeedUrls)
+ * [INPUT]: depends on nsh primitives (effect, Image, Scroll, signal, Text, View), nsh/base (Input), nsh/desktop (Menu), sipApi, appStore (mediaShows, notify, deleteMediaShowById, openEpisode), YouTubeLoginDialog, BilibiliLoginDialog, PlatformIcon, SipButton, SipDialog, and Icons
+ * [OUTPUT]: 重新登录与退出账号分组显示。exports SocialVideoTab unified Settings › 社交平台 tab for YouTube and Bilibili (account connection, one-click subscription/following import, inline subscription list with filter/add/refresh/unsubscribe)
  * [POS]: Mounted inside SettingsSocialPanel alongside X, Weibo, Jike, and Zhihu tabs for consistent platform account & subscription management
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { computed, effect, Image, List, signal, Text, View } from "nsh";
+import { effect, Image, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { sipApi } from "../api/client";
@@ -79,17 +79,16 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
         ? Boolean(tedAuth()?.signedIn)
         : Boolean(bilibiliAuth()?.signedIn);
 
-  const platformShows = computed(() =>
+  const platformShows = () =>
     mediaShows().filter((s) =>
       isYt()
         ? s.kind === "youtube" || s.feedUrl.toLowerCase().includes("youtube.com")
         : isTed()
           ? s.kind === "ted" || s.feedUrl.toLowerCase().includes("ted.com")
           : s.kind === "bilibili" || s.feedUrl.toLowerCase().includes("bilibili.com")
-    )
-  );
+    );
 
-  const filteredShows = computed(() => {
+  const filteredShows = () => {
     const q = filter().trim().toLowerCase();
     if (!q) return platformShows();
     return platformShows().filter(
@@ -98,7 +97,7 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
         (s.author ?? "").toLowerCase().includes(q) ||
         s.feedUrl.toLowerCase().includes(q)
     );
-  });
+  };
 
   function handleOpenLogin() {
     if (isYt()) {
@@ -265,9 +264,9 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
     }
   }
 
-  const subscribedFeedUrls = computed(() => new Set(platformShows().map((s) => s.feedUrl)));
+  const subscribedFeedUrls = () => new Set(platformShows().map((s) => s.feedUrl));
 
-  const filteredImportItems = computed(() => {
+  const filteredImportItems = () => {
     const q = importFilter().trim().toLowerCase();
     if (!q) return importItems();
     return importItems().filter(
@@ -276,7 +275,7 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
         (it.intro ?? "").toLowerCase().includes(q) ||
         it.author.toLowerCase().includes(q)
     );
-  });
+  };
 
   function toggleImportSelect(feedUrl: string) {
     importSelected.update((prev) => {
@@ -484,70 +483,64 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
             </View>
           }
         >
-          <List
-            testID={`social-${props.platform}-shows-list`}
-            class="rounded-xl border border-border overflow-hidden"
-            style={{ height: Math.min(360, Math.max(60, filteredShows().length * 60)) }}
-            each={filteredShows()}
-            estimatedItemSize={60}
-            keyExtractor={(s) => s.id}
-          >
-            {(show, idx) => (
-              <View
-                style={{ minHeight: 60 }}
-                class={
-                  idx() > 0
-                    ? "flex-row items-center justify-between gap-3 px-3.5 py-2.5 border-t border-border/70 hover:bg-muted/40"
-                    : "flex-row items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-muted/40"
-                }
-              >
-                <View class="flex-row items-center gap-3 flex-1 min-w-0">
-                  <If
-                    when={Boolean(show().cover)}
-                    else={
-                      <View class="w-9 h-9 rounded-full bg-muted items-center justify-center shrink-0">
-                        <Ico icon={Tv} size={14} class="text-muted-foreground" />
-                      </View>
-                    }
-                  >
-                    <Image
-                      src={show().cover!}
-                      class="w-9 h-9 rounded-full bg-muted shrink-0 object-cover"
+          <View class="rounded-xl border border-border overflow-hidden">
+            <Each of={filteredShows()}>
+              {(show, idx) => (
+                <View
+                  class={
+                    idx() > 0
+                      ? "flex-row items-center justify-between gap-3 px-3.5 py-2.5 border-t border-border/70 hover:bg-muted/40"
+                      : "flex-row items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-muted/40"
+                  }
+                >
+                  <View class="flex-row items-center gap-3 flex-1 min-w-0">
+                    <If
+                      when={Boolean(show().cover)}
+                      else={
+                        <View class="w-9 h-9 rounded-full bg-muted items-center justify-center shrink-0">
+                          <Ico icon={Tv} size={14} class="text-muted-foreground" />
+                        </View>
+                      }
+                    >
+                      <Image
+                        src={show().cover!}
+                        class="w-9 h-9 rounded-full bg-muted shrink-0 object-cover"
+                      />
+                    </If>
+                    <View class="flex-1 min-w-0 gap-0.5">
+                      <Text class="text-[13px] font-medium text-foreground truncate">
+                        {show().title}
+                      </Text>
+                      <Text class="text-[11.5px] text-muted-foreground truncate">
+                        {show().feedUrl}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View class="flex-row items-center gap-1.5 shrink-0">
+                    <SipButton
+                      size="xs"
+                      variant="secondary"
+                      icon={RefreshCw}
+                      label="更新"
+                      loadingLabel="更新中…"
+                      loading={() => refreshingId() === show().id}
+                      onPress={() => void handleRefreshShow(show().id, show().title)}
                     />
-                  </If>
-                  <View class="flex-1 min-w-0 gap-0.5">
-                    <Text class="text-[13px] font-medium text-foreground truncate">
-                      {show().title}
-                    </Text>
-                    <Text class="text-[11.5px] text-muted-foreground truncate">
-                      {show().feedUrl}
-                    </Text>
+                    <SipButton
+                      size="xs"
+                      variant="secondary"
+                      icon={Trash2}
+                      label="退订"
+                      loadingLabel="退订中…"
+                      loading={() => deletingId() === show().id}
+                      onPress={() => void handleDeleteShow(show().id, show().title)}
+                    />
                   </View>
                 </View>
-
-                <View class="flex-row items-center gap-1.5 shrink-0">
-                  <SipButton
-                    size="xs"
-                    variant="secondary"
-                    icon={RefreshCw}
-                    label="更新"
-                    loadingLabel="更新中…"
-                    loading={() => refreshingId() === show().id}
-                    onPress={() => void handleRefreshShow(show().id, show().title)}
-                  />
-                  <SipButton
-                    size="xs"
-                    variant="secondary"
-                    icon={Trash2}
-                    label="退订"
-                    loadingLabel="退订中…"
-                    loading={() => deletingId() === show().id}
-                    onPress={() => void handleDeleteShow(show().id, show().title)}
-                  />
-                </View>
-              </View>
-            )}
-          </List>
+              )}
+            </Each>
+          </View>
         </If>
       </View>
 
@@ -642,17 +635,14 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
                 )}
               </If>
 
-              <If
-                when={importLoading() && importItems().length === 0}
-                else={
-                  <List
-                    testID={`social-${props.platform}-import-list`}
-                    class="flex-1 min-h-0"
-                    contentClass="gap-2 pr-1"
-                    each={filteredImportItems()}
-                    estimatedItemSize={58}
-                    keyExtractor={(item) => item.feedUrl || item.id}
-                  >
+              <Scroll class="flex-1 min-h-0">
+                <View class="flex-col gap-2 pr-1">
+                  <If when={importLoading() && importItems().length === 0}>
+                    <Text class="text-[12.5px] text-muted-foreground py-8 text-center">
+                      正在拉取列表…
+                    </Text>
+                  </If>
+                  <Each of={filteredImportItems()}>
                     {(item) => {
                       const already = () =>
                         item().subscribed || subscribedFeedUrls().has(item().feedUrl);
@@ -723,13 +713,9 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
                         </View>
                       );
                     }}
-                  </List>
-                }
-              >
-                <Text class="text-[12.5px] text-muted-foreground py-8 text-center">
-                  正在拉取列表…
-                </Text>
-              </If>
+                  </Each>
+                </View>
+              </Scroll>
             </View>
           </SipDialog>
         )}

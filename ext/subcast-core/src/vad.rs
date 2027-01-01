@@ -360,32 +360,8 @@ pub fn align_sentences_to_audio(
 
     // Determine raw boundaries via speech mass, then snap interior boundaries to silence valleys within ±1.2s.
     let mut bounds = Vec::with_capacity(parts.len() + 1);
-    let raw_first = vad.speech.first().map(|s| s.0).unwrap_or(0.0);
-    let first_speech_rel = if raw_first > span * 0.4 && raw_first < span {
-        let pre_frames = ((raw_first / vad.hop_secs).floor() as usize).min(vad.frame_db.len());
-        let pre_silent = pre_frames > 0 && {
-            let mut pre = vad.frame_db[..pre_frames].to_vec();
-            pre.sort_by(f64::total_cmp);
-            // Relax clamp when leading audio before first speech is near-zero silence / quiet bed.
-            let p90 = pre[(pre.len() * 9 / 10).min(pre.len() - 1)];
-            p90 <= -40.0
-        };
-        if pre_silent {
-            raw_first.min((span - 0.15).max(0.0))
-        } else {
-            raw_first.min(span * 0.4)
-        }
-    } else {
-        raw_first.min(span * 0.4)
-    };
-    let last_speech_rel = vad
-        .speech
-        .last()
-        .map(|s| s.1)
-        .unwrap_or(span)
-        .max(span * 0.6)
-        .max(first_speech_rel + 0.15)
-        .min(span);
+    let first_speech_rel = vad.speech.first().map(|s| s.0).unwrap_or(0.0).min(span * 0.4);
+    let last_speech_rel = vad.speech.last().map(|s| s.1).unwrap_or(span).max(span * 0.6).min(span);
     bounds.push(first_speech_rel);
 
     let mut acc_w = 0.0f64;
@@ -503,19 +479,5 @@ mod tests {
         assert!(flat_split.abs_diff(total / 2) <= rate / 2);
         assert_eq!(find_silence_midpoint(&[], rate as u32), 0);
         assert_eq!(find_silence_midpoint(&[0.1], rate as u32), 0);
-    }
-
-    #[test]
-    fn relaxes_first_speech_clamp_for_silent_intro() {
-        let rate = 16_000;
-        let mut pcm = vec![0.0f32; rate as usize * 14]; // 14s pure silence intro
-        pcm.extend(synth_tone(6.0, 0.25, rate)); // speech at 14..20s
-        let segs = align_sentences_to_audio("Hello after a long silence.", 0.0, 20.0, &pcm, rate);
-        assert_eq!(segs.len(), 1);
-        assert!(
-            segs[0].start >= 13.5 && segs[0].start <= 14.5,
-            "expected start near 14s, got {}",
-            segs[0].start
-        );
     }
 }

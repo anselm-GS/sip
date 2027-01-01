@@ -1,8 +1,8 @@
 /**
  * [INPUT]: macOS PDFKit (PDFDocument, PDFPage), CoreGraphics, ImageIO, Vision (VNRecognizeTextRequest), and Foundation.
- * [OUTPUT]: C ABI sip_macos_ocr_pdf_page(pdf_path_utf8, page_index_zero_based, max_dim) with lock-guarded 1-entry PDFDocument
- *           reuse cache (keyed by path/mtime/size) returning heap-allocated JSON string with normalized Vision line bounding
- *           boxes (origin bottom-left matching PDF mediaBox), freed via sip_free_cstr; and sip_macos_render_pdf_cover.
+ * [OUTPUT]: C ABI sip_macos_ocr_pdf_page(pdf_path_utf8, page_index_zero_based, max_dim) returning heap-allocated JSON string
+ *           with normalized Vision line bounding boxes (origin bottom-left matching PDF mediaBox), freed via sip_free_cstr;
+ *           and sip_macos_render_pdf_cover(pdf_path_utf8, out_jpg_path_utf8, max_dim) rendering page 1 to JPEG.
  * [POS]: 100% offline Apple Vision OCR and PDFKit cover renderer backend for PDFs, invoked from book_ocr.rs and book_extract.rs.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -83,65 +83,6 @@ int sip_macos_render_pdf_cover(const char *pdf_path_utf8, const char *out_jpg_pa
     }
 }
 
-static NSLock *gPdfCacheLock = nil;
-static NSString *gCachedPdfPath = nil;
-static NSTimeInterval gCachedPdfMtime = 0;
-static unsigned long long gCachedPdfSize = 0;
-static PDFDocument *gCachedPdfDoc = nil;
-
-static void sip_ensure_pdf_cache_lock(void) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        gPdfCacheLock = [[NSLock alloc] init];
-    });
-}
-
-static CGImageRef sip_render_cached_pdf_page(NSString *path, int page_index_zero_based, CGFloat maxDim) {
-    sip_ensure_pdf_cache_lock();
-    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
-    if (!attrs) {
-        [gPdfCacheLock lock];
-        if (gCachedPdfPath && [gCachedPdfPath isEqualToString:path]) {
-            gCachedPdfPath = nil;
-            gCachedPdfMtime = 0;
-            gCachedPdfSize = 0;
-            gCachedPdfDoc = nil;
-        }
-        [gPdfCacheLock unlock];
-        return NULL;
-    }
-    NSDate *modDate = attrs[NSFileModificationDate];
-    NSTimeInterval mtime = modDate ? [modDate timeIntervalSince1970] : 0;
-    unsigned long long fileSize = [attrs fileSize];
-
-    [gPdfCacheLock lock];
-    PDFDocument *doc = nil;
-    if (gCachedPdfDoc && gCachedPdfPath &&
-        [gCachedPdfPath isEqualToString:path] &&
-        gCachedPdfMtime == mtime &&
-        gCachedPdfSize == fileSize) {
-        doc = gCachedPdfDoc;
-    } else {
-        NSURL *url = [NSURL fileURLWithPath:path];
-        doc = [[PDFDocument alloc] initWithURL:url];
-        if (doc) {
-            gCachedPdfPath = [path copy];
-            gCachedPdfMtime = mtime;
-            gCachedPdfSize = fileSize;
-            gCachedPdfDoc = doc;
-        }
-    }
-    CGImageRef cgImg = NULL;
-    if (doc && (NSUInteger)page_index_zero_based < [doc pageCount]) {
-        PDFPage *page = [doc pageAtIndex:(NSUInteger)page_index_zero_based];
-        if (page) {
-            cgImg = sip_render_pdf_page(page, maxDim);
-        }
-    }
-    [gPdfCacheLock unlock];
-    return cgImg;
-}
-
 char *sip_macos_ocr_pdf_page(const char *pdf_path_utf8, int page_index_zero_based, int max_dim) {
     @autoreleasepool {
         if (!pdf_path_utf8 || page_index_zero_based < 0) {
@@ -155,8 +96,17 @@ char *sip_macos_ocr_pdf_page(const char *pdf_path_utf8, int page_index_zero_base
         if (!path.length) {
             return sip_dup_json_obj(@{@"supported": @YES, @"text": @"", @"lines": @[]});
         }
+        NSURL *url = [NSURL fileURLWithPath:path];
+        PDFDocument *doc = [[PDFDocument alloc] initWithURL:url];
+        if (!doc || (NSUInteger)page_index_zero_based >= [doc pageCount]) {
+            return sip_dup_json_obj(@{@"supported": @YES, @"text": @"", @"lines": @[]});
+        }
+        PDFPage *page = [doc pageAtIndex:(NSUInteger)page_index_zero_based];
+        if (!page) {
+            return sip_dup_json_obj(@{@"supported": @YES, @"text": @"", @"lines": @[]});
+        }
         CGFloat dim = (max_dim >= 600 && max_dim <= 3200) ? (CGFloat)max_dim : 1800.0;
-        CGImageRef cgImg = sip_render_cached_pdf_page(path, page_index_zero_based, dim);
+        CGImageRef cgImg = sip_render_pdf_page(page, dim);
         if (!cgImg) {
             return sip_dup_json_obj(@{@"supported": @YES, @"text": @"", @"lines": @[]});
         }

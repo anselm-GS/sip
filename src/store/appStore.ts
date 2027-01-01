@@ -925,57 +925,6 @@ export const streamSortMode = computed<StreamSortMode>(() =>
     ? savedSortMode()
     : sipSettings().streamSortMode === "recommended" ? "recommended" : "latest"
 );
-const MAX_BOUNDED_SET_ENTRIES = 1_000;
-const SOCIAL_LIST_CONTENT_HTML_CAP = 16_000;
-
-function addBoundedSetEntry(set: Set<string>, value: string, max = MAX_BOUNDED_SET_ENTRIES) {
-  if (set.has(value)) {
-    set.delete(value);
-  }
-  set.add(value);
-  while (set.size > max) {
-    const oldest = set.values().next().value;
-    if (oldest === undefined) break;
-    set.delete(oldest);
-  }
-}
-
-function trimBoundedSet(set: Set<string>, max = MAX_BOUNDED_SET_ENTRIES) {
-  while (set.size > max) {
-    const oldest = set.values().next().value;
-    if (oldest === undefined) break;
-    set.delete(oldest);
-  }
-}
-
-function toListArticlePatch(base: RssArticle, full: RssArticle): RssArticle {
-  const isSocial = (full.origin ?? base.origin) === "social";
-  const cappedContentHtml = isSocial
-    ? full.contentHtml
-      ? full.contentHtml.slice(0, SOCIAL_LIST_CONTENT_HTML_CAP)
-      : full.contentHtml
-    : undefined;
-  return {
-    ...base,
-    title: full.title,
-    titleZh: full.titleZh,
-    summary: full.summary,
-    image: full.image,
-    videoUrl: full.videoUrl,
-    audioUrl: full.audioUrl,
-    hasRewrite: full.hasRewrite ?? Boolean(full.rewriteBody),
-    hasTranslation: full.hasTranslation ?? Boolean(full.translationMd),
-    readingMinutes: full.readingMinutes,
-    isBookmarked: full.isBookmarked,
-    isRead: full.isRead,
-    highlightCount: full.highlightCount,
-    socialMetaJson: full.socialMetaJson,
-    contentHtml: cappedContentHtml,
-    rewriteBody: undefined,
-    translationMd: undefined,
-  };
-}
-
 let streamRankSessionId = "";
 let streamRankSeed = 0;
 const impressionPending = new Map<string, { id: string; sourceId: string }>();
@@ -1005,7 +954,7 @@ export function queueArticleImpressions(list: Array<{ id: string; sourceId: stri
   let added = 0;
   for (const item of list) {
     if (!item.id || impressionSentInBatch.has(item.id)) continue;
-    addBoundedSetEntry(impressionSentInBatch, item.id);
+    impressionSentInBatch.add(item.id);
     impressionPending.set(item.id, item);
     added += 1;
   }
@@ -1666,34 +1615,8 @@ export const articleLoading = signal(false);
 export const articleError = signal<string | null>(null);
 export const articleVersion = signal<"rewrite" | "translation" | "original">("rewrite");
 export const articleChat = signal<ChatTurn[]>([]);
-export interface ArticleChatStreamState {
-  requestId: string;
-  text: string;
-  busy: boolean;
-}
-
-export const articleChatStreams = signal<Record<string, ArticleChatStreamState>>({});
-
-export const articleChatBusyId = computed<string | null>(() => {
-  const activeId = activeArticle()?.id ?? selectedArticleId();
-  const map = articleChatStreams();
-  if (activeId && map[activeId]?.busy) return activeId;
-  for (const [id, slot] of Object.entries(map)) {
-    if (slot.busy) return id;
-  }
-  return null;
-});
-export const articleChatBusy = computed(() => {
-  const activeId = activeArticle()?.id ?? selectedArticleId();
-  const map = articleChatStreams();
-  if (activeId && map[activeId]?.busy) return true;
-  return Object.values(map).some((s) => s.busy);
-});
-export const articleChatStreaming = computed(() => {
-  const activeId = activeArticle()?.id ?? selectedArticleId();
-  if (!activeId) return false;
-  return Boolean(articleChatStreams()[activeId]?.busy);
-});
+export const articleChatBusyId = signal<string | null>(null);
+export const articleChatBusy = computed(() => Boolean(articleChatBusyId()));
 
 export const selectedEpisodeId = signal<string | null>(null);
 export const activeEpisodeDetail = signal<EpisodeDetail | null>(null);
@@ -1719,36 +1642,7 @@ export function getMediaAiJob(kind: "deep" | "guide", episodeId: string): MediaA
 }
 
 // Live streaming text buffers for real-time word-by-word rendering
-export const articleChatStream = computed<{ articleId: string; text: string } | null>(() => {
-  const activeId = activeArticle()?.id ?? selectedArticleId();
-  if (!activeId) return null;
-  const slot = articleChatStreams()[activeId];
-  if (!slot || !slot.busy) return null;
-  return { articleId: activeId, text: slot.text };
-});
-
-function updateArticleChatStream(
-  articleId: string,
-  requestId: string,
-  patch: Partial<ArticleChatStreamState>
-) {
-  articleChatStreams.update((prev) => {
-    const cur = prev[articleId];
-    if (!cur || cur.requestId !== requestId) return prev;
-    return { ...prev, [articleId]: { ...cur, ...patch } };
-  });
-}
-
-function clearArticleChatStream(articleId: string, requestId?: string) {
-  articleChatStreams.update((prev) => {
-    const cur = prev[articleId];
-    if (!cur) return prev;
-    if (requestId && cur.requestId !== requestId) return prev;
-    const next = { ...prev };
-    delete next[articleId];
-    return next;
-  });
-}
+export const articleChatStream = signal<{ articleId: string; text: string } | null>(null);
 export const episodeChatStream = signal<{ episodeId: string; text: string } | null>(null);
 export interface EpisodeChatPrepState {
   episodeId: string;
@@ -1894,7 +1788,6 @@ let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let toastHoverPaused = false;
 let taskPollTimer: ReturnType<typeof setTimeout> | null = null;
 let taskPollRunner: (() => Promise<void>) | null = null;
-let taskPollingInitialized = false;
 
 export function pushOptimisticDownloadTask(taskId: string, title: string) {
   const cleanTitle = (title || "视频").trim();
@@ -2112,13 +2005,13 @@ async function syncLiveTranscript(openEp: string) {
 }
 
 export function startTaskPolling() {
-  if (taskPollingInitialized) return;
-  taskPollingInitialized = true;
+  if (taskPollTimer) return;
   let nextRevisionAt = 0;
+  let idleTick = 0;
   let revInFlight = false;
 
   const pollObsidianRevisionNow = (openOnly = false) => {
-    if (revInFlight || lifecycle() !== "active") return;
+    if (revInFlight) return;
     revInFlight = true;
     nextRevisionAt = Date.now() + (openOnly ? 1500 : 3000);
     void sipApi
@@ -2183,6 +2076,12 @@ export function startTaskPolling() {
       });
   };
 
+  effect(() => {
+    if (lifecycle() === "active") {
+      pollObsidianRevisionNow();
+    }
+  });
+
   const tasksEqual = (a: TaskStatus[], b: TaskStatus[]): boolean => {
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
@@ -2208,8 +2107,14 @@ export function startTaskPolling() {
   const pollOnce = async () => {
     try {
       const appActive = lifecycle() === "active";
-      if (!appActive) return;
-      if (Date.now() >= nextRevisionAt) pollObsidianRevisionNow(false);
+      if (Date.now() >= nextRevisionAt) pollObsidianRevisionNow(!appActive);
+      const hasRunningTasks = activeTasks().some((t) => !t.done);
+      if (!appActive && !hasRunningTasks) {
+        idleTick++;
+        if (idleTick % 8 !== 0) return;
+      } else {
+        idleTick = 0;
+      }
       const current = ++requestNumber;
       const { tasks } = await sipApi.tasks();
       if (current !== requestNumber) return;
@@ -2309,51 +2214,30 @@ export function startTaskPolling() {
 
   // 新任务的立即刷新也要重排下一次轮询，避免仍按空闲间隔等首批字节。
   const scheduleNext = () => {
-    if (taskPollTimer) {
-      clearTimeout(taskPollTimer);
-      taskPollTimer = null;
-    }
-    if (lifecycle() !== "active") {
-      return;
-    }
-    const list = activeTasks();
-    const hasRunningTasks = list.some((t) => !t.done);
-    const hasFastDownload = list.some(
+    if (taskPollTimer) clearTimeout(taskPollTimer);
+    const hasFastDownload = activeTasks().some(
       (t) => !t.done && t.kind === "media-download"
     );
     const openEp = selectedEpisodeId();
     const hasLiveTranscribe = Boolean(
-      openEp && list.some((t) => !t.done && t.id === `transcribe:${openEp}`)
+      openEp && activeTasks().some((t) => !t.done && t.id === `transcribe:${openEp}`)
     );
-    const delay = hasFastDownload
-      ? 350
-      : hasLiveTranscribe
-        ? 650
-        : hasRunningTasks
-          ? 1200
-          : 15_000;
+    const delay =
+      lifecycle() !== "active"
+        ? 1500
+        : hasFastDownload
+          ? 350
+          : hasLiveTranscribe
+            ? 650
+            : 1500;
     taskPollTimer = setTimeout(refresh, delay);
   };
   const refresh = async () => {
-    if (taskPollTimer) {
-      clearTimeout(taskPollTimer);
-      taskPollTimer = null;
-    }
     await pollOnce();
     scheduleNext();
   };
   taskPollRunner = refresh;
-  effect(() => {
-    if (lifecycle() === "active") {
-      pollObsidianRevisionNow(false);
-      if (!taskPollTimer) {
-        void refresh();
-      }
-    } else if (taskPollTimer) {
-      clearTimeout(taskPollTimer);
-      taskPollTimer = null;
-    }
-  });
+  scheduleNext();
 }
 
 let settingsRequest = 0;
@@ -3855,23 +3739,6 @@ const titleQueue = new Map<string, string>();
 let titleFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let titleTranslateGeneration = 0;
 
-function mergeTranslatedTitles(incoming: Record<string, string>): boolean {
-  const entries = Object.entries(incoming);
-  if (entries.length === 0) return false;
-  let changed = false;
-  translatedTitles.update((prev) => {
-    let next: Record<string, string> | null = null;
-    for (const [k, v] of entries) {
-      if (prev[k] === v) continue;
-      if (!next) next = { ...prev };
-      next[k] = v;
-      changed = true;
-    }
-    return next ?? prev;
-  });
-  return changed;
-}
-
 function flushTitleQueue() {
   titleFlushTimer = null;
   if (titleQueue.size === 0) return;
@@ -3898,7 +3765,7 @@ function flushTitleQueue() {
       if (generation !== titleTranslateGeneration) return;
       auxiliaryModelHealth.reportSuccess("titleTranslate");
       if (res.titles && Object.keys(res.titles).length > 0) {
-        mergeTranslatedTitles(res.titles);
+        translatedTitles.update((prev) => ({ ...prev, ...res.titles }));
       }
     })
     .catch((err) => {
@@ -3952,7 +3819,7 @@ export async function retranslateTitles(items: { id: string; text: string }[]) {
     if (generation !== titleTranslateGeneration) return;
     auxiliaryModelHealth.reportSuccess("titleTranslate");
     if (res.titles && Object.keys(res.titles).length > 0) {
-      mergeTranslatedTitles(res.titles);
+      translatedTitles.update((prev) => ({ ...prev, ...res.titles }));
       notify("已更新标题翻译");
     } else {
       notify("未获取到新的标题译文，请检查翻译模型配置", "error");
@@ -4900,14 +4767,9 @@ const MAX_ARTICLE_CHAT_CACHE = 64;
 function rememberArticleChat(id: string, turns: ChatTurn[]) {
   if (articleChatMemory.has(id)) articleChatMemory.delete(id);
   articleChatMemory.set(id, turns);
-  while (articleChatMemory.size > MAX_ARTICLE_CHAT_CACHE) {
+  if (articleChatMemory.size > MAX_ARTICLE_CHAT_CACHE) {
     const oldest = articleChatMemory.keys().next().value;
-    if (!oldest) break;
-    articleChatMemory.delete(oldest);
-    const ledger = articleChatLedger.get(oldest);
-    if (ledger && !ledger.inFlight) {
-      articleChatLedger.delete(oldest);
-    }
+    if (oldest) articleChatMemory.delete(oldest);
   }
 }
 
@@ -4951,7 +4813,7 @@ export async function hydrateArticleFulltext(
   const isCurrent = () => selectedArticleId() === id && activeArticle()?.id === id && activeArticle()?.link === link;
   if (inFlightFulltextIds.has(id)) return false;
 
-  addBoundedSetEntry(attemptedFulltextIds, id);
+  attemptedFulltextIds.add(id);
   inFlightFulltextIds.add(id);
   fulltextLoadingArticleId.set(id);
   fulltextErrorById.update((prev) => {
@@ -5070,13 +4932,9 @@ export function handleAppLifecycleChange(state: string) {
 }
 
 function updateFolderUnread(sourceId: string, change: number | "clear") {
-  obsidianSources.update((sources) => {
-    const target = sources.find((s) => s.id === sourceId);
-    if (!target) return sources;
-    const nextCount = change === "clear" ? 0 : Math.max(0, target.unreadCount + change);
-    if (nextCount === target.unreadCount) return sources;
-    return sources.map((s) => (s.id !== sourceId ? s : { ...s, unreadCount: nextCount }));
-  });
+  obsidianSources.update(sources => sources.map(s => s.id !== sourceId ? s : {
+    ...s, unreadCount: change === "clear" ? 0 : Math.max(0, s.unreadCount + change),
+  }));
 }
 
 function adjustSourceUnread(origin: string, sourceId: string, delta: number) {
@@ -5084,23 +4942,21 @@ function adjustSourceUnread(origin: string, sourceId: string, delta: number) {
   if (origin === "obsidian") {
     updateFolderUnread(sourceId, delta);
   } else if (origin === "personal" || origin === "social") {
-    personalFeeds.update((feeds) => {
-      const target = feeds.find((f) => f.id === sourceId);
-      if (!target) return feeds;
-      const curCount = target.unreadCount ?? 0;
-      const nextCount = Math.max(0, curCount + delta);
-      if (nextCount === curCount) return feeds;
-      return feeds.map((f) => (f.id !== sourceId ? f : { ...f, unreadCount: nextCount }));
-    });
+    personalFeeds.update((feeds) =>
+      feeds.map((f) =>
+        f.id !== sourceId
+          ? f
+          : { ...f, unreadCount: Math.max(0, (f.unreadCount ?? 0) + delta) }
+      )
+    );
   } else if (origin === "qiaomu") {
-    qiaomuSources.update((sources) => {
-      const target = sources.find((s) => s.id === sourceId);
-      if (!target) return sources;
-      const curCount = target.unreadCount ?? 0;
-      const nextCount = Math.max(0, curCount + delta);
-      if (nextCount === curCount) return sources;
-      return sources.map((s) => (s.id !== sourceId ? s : { ...s, unreadCount: nextCount }));
-    });
+    qiaomuSources.update((sources) =>
+      sources.map((s) =>
+        s.id !== sourceId
+          ? s
+          : { ...s, unreadCount: Math.max(0, (s.unreadCount ?? 0) + delta) }
+      )
+    );
   }
 }
 
@@ -5150,11 +5006,9 @@ export function syncEpisodeProgressResult(
   if (res?.showId && typeof res.unplayed === "number") {
     const sid = res.showId;
     const nextUnplayed = Math.max(0, res.unplayed);
-    mediaShows.update((list) => {
-      const target = list.find((s) => s.id === sid);
-      if (!target || target.unplayed === nextUnplayed) return list;
-      return list.map((s) => (s.id === sid ? { ...s, unplayed: nextUnplayed } : s));
-    });
+    mediaShows.update((list) =>
+      list.map((s) => (s.id === sid ? { ...s, unplayed: nextUnplayed } : s))
+    );
   }
 }
 
@@ -5435,9 +5289,26 @@ export async function openArticle(id: string, opts?: { keepReturnStack?: boolean
     } else {
       articleVersion.set("original");
     }
-    trimBoundedSet(attemptedFulltextIds);
     articles.update((list) =>
-      list.map((a) => (a.id === id ? toListArticlePatch(a, article) : a))
+      list.map((a) =>
+        a.id === id
+          ? {
+              ...a,
+              isRead: article.isRead,
+              isBookmarked: article.isBookmarked,
+              title: article.title,
+              titleZh: article.titleZh,
+              summary: article.summary,
+              image: article.image,
+              videoUrl: article.videoUrl,
+              contentHtml: article.contentHtml,
+              readingMinutes: article.readingMinutes,
+              socialMetaJson: article.socialMetaJson,
+              hasRewrite: article.hasRewrite,
+              hasTranslation: article.hasTranslation,
+            }
+          : a
+      )
     );
     scheduleNextArticlesPrefetch({
       currentId: id,
@@ -5466,30 +5337,11 @@ export async function openArticle(id: string, opts?: { keepReturnStack?: boolean
 
 export function applyHydratedArticle(article: RssArticle) {
   if (!article?.id) return;
-  updatePrefetchedArticle(article.id, (cur) => ({
-    ...cur,
-    ...article,
-    isBookmarked: cur.isBookmarked,
-  }));
   articles.update((list) =>
-    list.map((a) =>
-      a.id === article.id
-        ? toListArticlePatch(a, { ...a, ...article, isBookmarked: a.isBookmarked })
-        : a
-    )
+    list.map((a) => (a.id === article.id ? { ...a, ...article, isBookmarked: a.isBookmarked } : a))
   );
   activeArticle.update((cur) =>
     cur && cur.id === article.id ? { ...cur, ...article, isBookmarked: cur.isBookmarked } : cur
-  );
-  previewSession.update((s) =>
-    s?.articles
-      ? {
-          ...s,
-          articles: s.articles.map((a) =>
-            a.id === article.id ? { ...a, ...article, isBookmarked: a.isBookmarked } : a
-          ),
-        }
-      : s
   );
 }
 
@@ -5505,7 +5357,7 @@ function patchArticleFulltext(id: string, link: string, result: ArticleFulltextR
 function updateArticleCopies(id: string, update: (article: RssArticle) => RssArticle) {
   updatePrefetchedArticle(id, update);
   articles.update((list) =>
-    list.map((a) => (a.id === id ? toListArticlePatch(a, update(a)) : a))
+    list.map((a) => (a.id === id ? update(a) : a))
   );
   activeArticle.update((cur) =>
     cur && cur.id === id ? update(cur) : cur
@@ -5803,11 +5655,12 @@ const cancelledChatStreamKeys = new Set<string>();
 export function stopActiveArticleChat(articleId: string): { stopped: boolean; hadPartial: boolean } {
   const key = activeArticleStreamKeys.get(articleId);
   if (!key) return { stopped: false, hadPartial: false };
-  addBoundedSetEntry(cancelledChatStreamKeys, key);
+  cancelledChatStreamKeys.add(key);
   activeArticleStreamKeys.delete(articleId);
-  const slot = articleChatStreams()[articleId];
-  const partial = slot?.requestId === key ? slot.text : "";
-  clearArticleChatStream(articleId, key);
+  const partial =
+    articleChatStream()?.articleId === articleId ? (articleChatStream()?.text ?? "") : "";
+  articleChatStream.set(null);
+  if (articleChatBusyId() === articleId) articleChatBusyId.set(null);
   const cancelPromise = sipApi.cancelAiJob({ requestId: key });
   clearChatInFlight(`article:${articleId}`);
   const ledger = getArticleChatLedger(articleId);
@@ -5824,7 +5677,7 @@ export function stopActiveArticleChat(articleId: string): { stopped: boolean; ha
       model: modelLabel,
     };
     const nextChat = [...(articleChatMemory.get(articleId) ?? articleChat()), turn];
-    rememberArticleChat(articleId, nextChat);
+    articleChatMemory.set(articleId, nextChat);
     if (activeArticle()?.id === articleId) {
       articleChat.set(nextChat);
     }
@@ -5845,7 +5698,7 @@ export function stopActiveArticleChat(articleId: string): { stopped: boolean; ha
       const createdAt = Date.now();
       const turn: ChatTurn = { role: "assistant", content: rescued, model: modelLabel };
       const nextChat = [...(articleChatMemory.get(articleId) ?? articleChat()), turn];
-      rememberArticleChat(articleId, nextChat);
+      articleChatMemory.set(articleId, nextChat);
       if (activeArticle()?.id === articleId) {
         articleChat.set(nextChat);
       }
@@ -5871,22 +5724,15 @@ export async function askActiveArticle(question: string, deriveImage = false) {
   chatLedger.inFlight = true;
   chatLedger.lastLiveWriteAt = Date.now();
   articleChat.set(optimistic);
-  rememberArticleChat(art.id, optimistic);
-  const prevKey = activeArticleStreamKeys.get(art.id);
-  if (prevKey) {
-    addBoundedSetEntry(cancelledChatStreamKeys, prevKey);
-    void sipApi.cancelAiJob({ requestId: prevKey }).catch(() => {});
-  }
+  articleChatMemory.set(art.id, optimistic);
+  articleChatBusyId.set(art.id);
   const streamKey = `art-chat:${art.id}:${Date.now()}`;
   activeArticleStreamKeys.set(art.id, streamKey);
   markChatInFlight(`article:${art.id}`, q);
-  articleChatStreams.update((prev) => ({
-    ...prev,
-    [art.id]: { requestId: streamKey, text: "", busy: true },
-  }));
+  articleChatStream.set({ articleId: art.id, text: "" });
   const stopPoll = startAiStreamPoll(streamKey, (text) => {
-    if (cancelledChatStreamKeys.has(streamKey) || activeArticleStreamKeys.get(art.id) !== streamKey) return;
-    updateArticleChatStream(art.id, streamKey, { text });
+    if (cancelledChatStreamKeys.has(streamKey)) return;
+    articleChatStream.set({ articleId: art.id, text });
   });
   try {
     const articleSnap =
@@ -5906,7 +5752,7 @@ export async function askActiveArticle(question: string, deriveImage = false) {
       articleSnap,
       deriveImage
     );
-    if (cancelledChatStreamKeys.has(streamKey) || activeArticleStreamKeys.get(art.id) !== streamKey) return;
+    if (cancelledChatStreamKeys.has(streamKey)) return;
     const rawChat: ChatTurn[] =
       Array.isArray(res.chat) && res.chat.length > 0
         ? res.chat
@@ -5918,31 +5764,32 @@ export async function askActiveArticle(question: string, deriveImage = false) {
             : turn
         )
       : rawChat;
-    rememberArticleChat(art.id, nextChat);
+    articleChatMemory.set(art.id, nextChat);
     getArticleChatLedger(art.id).lastLiveWriteAt = Date.now();
     if (activeArticle()?.id === art.id) {
       articleChat.set(nextChat);
       return res;
     }
   } catch (e) {
-    if (cancelledChatStreamKeys.has(streamKey) || activeArticleStreamKeys.get(art.id) !== streamKey) return;
+    if (cancelledChatStreamKeys.has(streamKey)) return;
     notify(String(e), "error");
     const errChat: ChatTurn[] = [
       ...optimistic,
       { role: "assistant", content: `抱歉，请求失败：${String(e)}` },
     ];
-    rememberArticleChat(art.id, errChat);
+    articleChatMemory.set(art.id, errChat);
     if (activeArticle()?.id === art.id) {
       articleChat.set(errChat);
     }
   } finally {
     stopPoll();
+    clearChatInFlight(`article:${art.id}`);
     if (activeArticleStreamKeys.get(art.id) === streamKey) {
-      clearChatInFlight(`article:${art.id}`);
       activeArticleStreamKeys.delete(art.id);
       getArticleChatLedger(art.id).inFlight = false;
+      articleChatStream.set(null);
+      if (articleChatBusyId() === art.id) articleChatBusyId.set(null);
     }
-    clearArticleChatStream(art.id, streamKey);
     cancelledChatStreamKeys.delete(streamKey);
   }
 }
@@ -5953,9 +5800,10 @@ export async function rewindActiveArticleChat(keepCount: number): Promise<boolea
   const safeKeep = Math.max(0, Math.floor(keepCount));
   const runningKey = activeArticleStreamKeys.get(art.id);
   if (runningKey) {
-    addBoundedSetEntry(cancelledChatStreamKeys, runningKey);
+    cancelledChatStreamKeys.add(runningKey);
     activeArticleStreamKeys.delete(art.id);
-    clearArticleChatStream(art.id, runningKey);
+    articleChatStream.set(null);
+    if (articleChatBusyId() === art.id) articleChatBusyId.set(null);
     clearChatInFlight(`article:${art.id}`);
     void sipApi.cancelAiJob({ requestId: runningKey }).catch(() => {});
   }
@@ -5966,14 +5814,14 @@ export async function rewindActiveArticleChat(keepCount: number): Promise<boolea
   rewindLedger.clearedAt = Date.now();
   rewindLedger.lastLiveWriteAt = rewindLedger.clearedAt;
   articleChat.set(sliced);
-  rememberArticleChat(art.id, sliced);
+  articleChatMemory.set(art.id, sliced);
   try {
     const res = await sipApi.truncateChatTurns({
       targetKey: `article:${art.id}`,
       keepCount: safeKeep,
     });
     if (Array.isArray(res.chat)) {
-      rememberArticleChat(art.id, res.chat);
+      articleChatMemory.set(art.id, res.chat);
       if (activeArticle()?.id === art.id) {
         articleChat.set(res.chat);
       }
@@ -5981,7 +5829,7 @@ export async function rewindActiveArticleChat(keepCount: number): Promise<boolea
     return true;
   } catch (e) {
     articleChat.set(prev);
-    rememberArticleChat(art.id, prev);
+    articleChatMemory.set(art.id, prev);
     notify(`回溯失败：${String(e)}`, "error");
     return false;
   }
@@ -5991,16 +5839,6 @@ export async function clearActiveArticleChat() {
   const art = activeArticle();
   articleChat.set([]);
   if (!art) return;
-  const runningKey = activeArticleStreamKeys.get(art.id);
-  if (runningKey) {
-    addBoundedSetEntry(cancelledChatStreamKeys, runningKey);
-    activeArticleStreamKeys.delete(art.id);
-    clearArticleChatStream(art.id, runningKey);
-    clearChatInFlight(`article:${art.id}`);
-    void sipApi.cancelAiJob({ requestId: runningKey }).catch(() => {});
-  } else {
-    clearArticleChatStream(art.id);
-  }
   const clearLedger = getArticleChatLedger(art.id);
   clearLedger.inFlight = false;
   clearLedger.clearedAt = Date.now();
@@ -6923,14 +6761,10 @@ export async function batchMarkSourcesRead(sourceIds: string[]) {
 
 export async function updateMediaShowMeta(
   id: string,
-  opts: { title?: string; group?: string; silent?: boolean }
+  opts: { title?: string; group?: string }
 ) {
   try {
-    const res = await sipApi.updateMediaShowMeta({
-      id,
-      ...(opts.title !== undefined ? { title: opts.title } : {}),
-      ...(opts.group !== undefined ? { group: opts.group } : {}),
-    });
+    const res = await sipApi.updateMediaShowMeta({ id, ...opts });
     mediaShows.set(res.shows);
     mediaShowGroups.set(res.showGroups);
     feedFolders.set(res.folders);
@@ -6947,99 +6781,14 @@ export async function updateMediaShowMeta(
           show: d.show ? { ...d.show, title: updated.title } : d.show,
         });
       }
-      if (!opts.silent) notify(`已重命名为「${updated.title}」`);
-    } else if (opts.group !== undefined && !opts.silent) {
+      notify(`已重命名为「${updated.title}」`);
+    } else if (opts.group !== undefined) {
       const g = opts.group.trim();
       notify(g ? `已移至分组「${g}」` : "已移出分组");
     }
     return true;
   } catch (e) {
-    if (!opts.silent) notify(`更新失败：${String(e)}`, "error");
-    return false;
-  }
-}
-
-export async function batchUpdateMediaShows(
-  ids: string[],
-  opts: { group?: string; silent?: boolean }
-): Promise<boolean> {
-  if (ids.length === 0) return false;
-  try {
-    const res = await sipApi.batchUpdateMediaShows({
-      ids,
-      ...(opts.group !== undefined ? { group: opts.group } : {}),
-    });
-    if (res.shows) mediaShows.set(res.shows);
-    if (res.showGroups) mediaShowGroups.set(res.showGroups);
-    if (res.folders) feedFolders.set(res.folders);
-    if (res.folderParents) folderParents.set(res.folderParents);
-    const ch = activeChannel();
-    if (ch.mode === "personal" && ch.groupName) {
-      void loadCurrentStream(false);
-    }
-    if (!opts.silent && opts.group !== undefined) {
-      const g = opts.group.trim();
-      notify(g ? `已将 ${ids.length} 个节目移至「${g}」` : `已将 ${ids.length} 个节目移出分组`);
-    }
-    return true;
-  } catch (e) {
-    if (!opts.silent) notify(`批量操作失败：${e instanceof Error ? e.message : String(e)}`, "error");
-    return false;
-  }
-}
-
-export async function batchDeleteMediaShows(ids: string[]): Promise<boolean> {
-  if (ids.length === 0) return false;
-  try {
-    const res = await sipApi.batchDeleteMediaShows({ ids });
-    if (res.shows) mediaShows.set(res.shows);
-    if (res.showGroups) mediaShowGroups.set(res.showGroups);
-    if (res.folders) feedFolders.set(res.folders);
-    if (res.folderParents) folderParents.set(res.folderParents);
-    const failed = res.failedIds ?? [];
-    const failedSet = new Set(failed);
-    const deletedCount = ids.length - failedSet.size;
-    const ch = activeChannel();
-    if (ch.mode === "media" && ch.showId && ids.includes(ch.showId) && !failedSet.has(ch.showId)) {
-      await selectChannel({ mode: "media", label: "全部音视频" });
-    }
-    if (failed.length > 0) {
-      notify(
-        deletedCount > 0
-          ? `已取消 ${deletedCount} 个节目，${failed.length} 个失败`
-          : `取消 ${failed.length} 个节目失败`,
-        "error"
-      );
-      return false;
-    }
-    notify(`已取消 ${deletedCount} 个节目`);
-    return true;
-  } catch (e) {
-    notify(`批量取消失败：${e instanceof Error ? e.message : String(e)}`, "error");
-    return false;
-  }
-}
-
-export async function batchMoveObsidianSources(ids: string[], group: string): Promise<boolean> {
-  if (ids.length === 0) return false;
-  try {
-    const res = await sipApi.batchUpdateObsidianSources({ ids, group });
-    if (res.obsidianSources) obsidianSources.set(res.obsidianSources);
-    if (res.folders) feedFolders.set(res.folders);
-    if (res.folderParents) folderParents.set(res.folderParents);
-    const ch = activeChannel();
-    if (ch.mode === "personal" && ch.groupName) {
-      void loadCurrentStream(false);
-    }
-    const clean = group.trim();
-    notify(
-      clean
-        ? `已将 ${ids.length} 个文件夹移至「${clean}」`
-        : `已将 ${ids.length} 个文件夹移出分组`
-    );
-    return true;
-  } catch (e) {
-    notify(`批量移动失败：${e instanceof Error ? e.message : String(e)}`, "error");
+    notify(`更新失败：${String(e)}`, "error");
     return false;
   }
 }
@@ -7504,59 +7253,8 @@ export async function setSidebarHiddenKeysBatch(keys: string[], hide: boolean) {
   await updateSipTypography({ sidebarHiddenKeys: Array.from(cur) });
 }
 
-let sidebarExpandedSaveTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingSidebarExpanded: string[] | null = null;
-
-function stringArraysEqual(
-  a: readonly string[] | undefined,
-  b: readonly string[] | undefined
-): boolean {
-  if (a === b) return true;
-  if (!a || !b || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
 export async function setSidebarExpandedFolders(folders: string[]) {
-  const deduped = Array.from(new Set(folders));
-  if (stringArraysEqual(sipSettings().sidebarExpandedFolders, deduped)) return;
-
-  pendingSidebarExpanded = deduped;
-  const u = unifiedSettings();
-  if (u) {
-    bumpSettingsWriteEpoch();
-    unifiedSettings.set({ ...u, sip: { ...sipSettings(), sidebarExpandedFolders: deduped } });
-  }
-  if (sidebarExpandedSaveTimer) {
-    clearTimeout(sidebarExpandedSaveTimer);
-  }
-  sidebarExpandedSaveTimer = setTimeout(() => {
-    sidebarExpandedSaveTimer = null;
-    const toSave = pendingSidebarExpanded;
-    pendingSidebarExpanded = null;
-    if (!toSave) return;
-    const writeEpoch = getSettingsWriteEpoch();
-    const payloadSip = { ...sipSettings(), sidebarExpandedFolders: toSave };
-    void sipApi
-      .saveSettings({ sip: payloadSip })
-      .then((saved) => {
-        if (getSettingsWriteEpoch() > writeEpoch + 1) return;
-        if (pendingSidebarExpanded !== null) return;
-        const curExpanded = sipSettings().sidebarExpandedFolders;
-        if (
-          stringArraysEqual(curExpanded, toSave) &&
-          stringArraysEqual(saved?.sip?.sidebarExpandedFolders, curExpanded)
-        ) {
-          return;
-        }
-        unifiedSettings.set(saved);
-      })
-      .catch((e) => {
-        notify(`保存阅读偏好失败：${String(e)}`, "error");
-      });
-  }, 250);
+  await updateSipTypography({ sidebarExpandedFolders: Array.from(new Set(folders)) });
 }
 
 export async function setSidebarPinnedKeys(keys: string[]) {
@@ -7868,10 +7566,7 @@ type TranscriptWaitDecision =
   | { status: "cancelled" }
   | { status: "failed"; error: string };
 
-let transcriptWaitSeq = 0;
-
 interface ActiveTranscriptWait {
-  waiterId: number;
   episodeId: string;
   startedByWait: boolean;
   resolve: (decision: TranscriptWaitDecision) => void;
@@ -7880,14 +7575,9 @@ interface ActiveTranscriptWait {
 
 const activeTranscriptWaits = new Map<string, ActiveTranscriptWait>();
 
-function settleTranscriptWait(
-  key: string,
-  decision: TranscriptWaitDecision,
-  expectedWaiterId?: number
-) {
+function settleTranscriptWait(key: string, decision: TranscriptWaitDecision) {
   const w = activeTranscriptWaits.get(key);
   if (!w) return;
-  if (expectedWaiterId !== undefined && w.waiterId !== expectedWaiterId) return;
   activeTranscriptWaits.delete(key);
   clearInterval(w.timer);
   w.resolve(decision);
@@ -7990,21 +7680,18 @@ export async function ensureEpisodeTranscript(
   settleTranscriptWait(waitKey, { status: "cancelled" });
 
   return new Promise<TranscriptWaitDecision>((resolve) => {
-    const myWaiterId = ++transcriptWaitSeq;
     const startedAt = Date.now();
     let checkingDetail = false;
-    const isCurrentWaiter = () => activeTranscriptWaits.get(waitKey)?.waiterId === myWaiterId;
     const poll = () => {
-      if (!isCurrentWaiter()) return;
       const task = activeTasks().find((t) => t.id === taskId) ?? null;
       opts.onProgress?.(task, rec.label);
       if (task && task.done) {
         if (task.stage === "stopped") {
-          settleTranscriptWait(waitKey, { status: "cancelled" }, myWaiterId);
+          settleTranscriptWait(waitKey, { status: "cancelled" });
           return;
         }
         if (task.error) {
-          settleTranscriptWait(waitKey, { status: "failed", error: task.error }, myWaiterId);
+          settleTranscriptWait(waitKey, { status: "failed", error: task.error });
           return;
         }
         if (!checkingDetail) {
@@ -8012,24 +7699,18 @@ export async function ensureEpisodeTranscript(
           void sipApi
             .getEpisodeDetail(episodeId)
             .then((det) => {
-              if (!isCurrentWaiter()) return;
               applyEpisodeStudyDetail(det);
               if ((det.transcript?.segments?.length ?? 0) > 0) {
-                settleTranscriptWait(waitKey, { status: "ready" }, myWaiterId);
+                settleTranscriptWait(waitKey, { status: "ready" });
               } else {
-                settleTranscriptWait(
-                  waitKey,
-                  {
-                    status: "failed",
-                    error: "转写已完成但未生成有效字幕",
-                  },
-                  myWaiterId
-                );
+                settleTranscriptWait(waitKey, {
+                  status: "failed",
+                  error: "转写已完成但未生成有效字幕",
+                });
               }
             })
             .catch((e) => {
-              if (!isCurrentWaiter()) return;
-              settleTranscriptWait(waitKey, { status: "failed", error: String(e) }, myWaiterId);
+              settleTranscriptWait(waitKey, { status: "failed", error: String(e) });
             });
         }
         return;
@@ -8039,42 +7720,26 @@ export async function ensureEpisodeTranscript(
         void sipApi
           .getEpisodeDetail(episodeId)
           .then((det) => {
-            if (!isCurrentWaiter()) return;
             applyEpisodeStudyDetail(det);
             if ((det.transcript?.segments?.length ?? 0) > 0) {
-              settleTranscriptWait(waitKey, { status: "ready" }, myWaiterId);
+              settleTranscriptWait(waitKey, { status: "ready" });
             } else {
-              settleTranscriptWait(
-                waitKey,
-                {
-                  status: "failed",
-                  error: "字幕转写任务已中断，请重试",
-                },
-                myWaiterId
-              );
+              settleTranscriptWait(waitKey, {
+                status: "failed",
+                error: "字幕转写任务已中断，请重试",
+              });
             }
           })
           .catch(() => {
-            if (!isCurrentWaiter()) return;
-            settleTranscriptWait(
-              waitKey,
-              {
-                status: "failed",
-                error: "字幕转写任务已中断，请重试",
-              },
-              myWaiterId
-            );
+            settleTranscriptWait(waitKey, {
+              status: "failed",
+              error: "字幕转写任务已中断，请重试",
+            });
           });
       }
     };
     const timer = setInterval(poll, 600);
-    activeTranscriptWaits.set(waitKey, {
-      waiterId: myWaiterId,
-      episodeId,
-      startedByWait,
-      resolve,
-      timer,
-    });
+    activeTranscriptWaits.set(waitKey, { episodeId, startedByWait, resolve, timer });
     poll();
   });
 }
@@ -8421,7 +8086,7 @@ export async function rewindActiveEpisodeChat(keepCount: number): Promise<boolea
   const safeKeep = Math.max(0, Math.floor(keepCount));
   const runningKey = activeEpisodeStreamKeys.get(episodeId);
   if (runningKey) {
-    addBoundedSetEntry(cancelledChatStreamKeys, runningKey);
+    cancelledChatStreamKeys.add(runningKey);
     activeEpisodeStreamKeys.delete(episodeId);
     episodeChatStream.set(null);
     mediaBusyLabel.set(null);
@@ -8460,7 +8125,7 @@ export function stopActiveEpisodeChat(episodeId: string): { stopped: boolean; ha
     }
     return { stopped: false, hadPartial: false };
   }
-  addBoundedSetEntry(cancelledChatStreamKeys, key);
+  cancelledChatStreamKeys.add(key);
   activeEpisodeStreamKeys.delete(episodeId);
   const partial =
     episodeChatStream()?.episodeId === episodeId ? (episodeChatStream()?.text ?? "") : "";
@@ -8662,11 +8327,6 @@ export async function toggleAppColorMode() {
 }
 
 export async function updateSipTypography(patch: Partial<SipSettings>) {
-  if ("sidebarExpandedFolders" in patch && sidebarExpandedSaveTimer) {
-    clearTimeout(sidebarExpandedSaveTimer);
-    sidebarExpandedSaveTimer = null;
-    pendingSidebarExpanded = null;
-  }
   const prevTarget =
     patch.translationTargetLang !== undefined ? effectiveTranslationTargetLang() : null;
   const u = unifiedSettings();

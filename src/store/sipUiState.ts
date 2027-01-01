@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on signal from "nsh", sipApi from "../api/client", SipUiUserState from "../utils/sipUi"
- * [OUTPUT]: exports buildSipUiCardKey, hydrateSipUiStates, getSipUiCardState, updateSipUiCardState, commitSipUiPreviewState, getSipUiStateStatsForTest, and resetSipUiStateForTest
+ * [OUTPUT]: exports buildSipUiCardKey, hydrateSipUiStates, getSipUiCardState, updateSipUiCardState, commitSipUiPreviewState, and resetSipUiStateForTest
  * [POS]: Cross-surface reactive Signal mirror + 200ms debounced SQLite persistence for Sip Learning UI cards (assistant, article, book, media)
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -21,48 +21,10 @@ export interface SipUiCardMeta {
   preview?: boolean;
 }
 
-const MAX_HYDRATED_SCOPES = 256;
-const MAX_STATE_ENTRIES = 1024;
-
 const stateSignals = new Map<string, Signal<SipUiUserState>>();
 const contentHashes = new Map<string, string>();
-const localRevisions = new Map<string, number>();
 const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const hydratedScopes = new Set<string>();
-let nextRevision = 0;
-
-function touchMapKey<K, V>(map: Map<K, V>, key: K, value: V): void {
-  if (map.has(key)) map.delete(key);
-  map.set(key, value);
-}
-
-function pruneStateEntries(): void {
-  if (stateSignals.size <= MAX_STATE_ENTRIES && contentHashes.size <= MAX_STATE_ENTRIES) {
-    return;
-  }
-  for (const key of Array.from(stateSignals.keys())) {
-    if (stateSignals.size <= MAX_STATE_ENTRIES) break;
-    if (debounceTimers.has(key)) continue;
-    stateSignals.delete(key);
-    contentHashes.delete(key);
-    localRevisions.delete(key);
-  }
-  for (const key of Array.from(contentHashes.keys())) {
-    if (contentHashes.size <= MAX_STATE_ENTRIES) break;
-    if (debounceTimers.has(key)) continue;
-    contentHashes.delete(key);
-  }
-}
-
-function touchHydratedScope(scopeKey: string): void {
-  if (hydratedScopes.has(scopeKey)) hydratedScopes.delete(scopeKey);
-  hydratedScopes.add(scopeKey);
-  while (hydratedScopes.size > MAX_HYDRATED_SCOPES) {
-    const oldest = hydratedScopes.values().next().value;
-    if (oldest !== undefined) hydratedScopes.delete(oldest);
-    else break;
-  }
-}
 
 export function buildSipUiCardKey(
   surface: SipUiSurface,
@@ -78,9 +40,6 @@ function getOrCreateSignal(cardKey: string): Signal<SipUiUserState> {
   if (!sig) {
     sig = signal<SipUiUserState>({});
     stateSignals.set(cardKey, sig);
-    pruneStateEntries();
-  } else {
-    touchMapKey(stateSignals, cardKey, sig);
   }
   return sig;
 }
@@ -134,11 +93,9 @@ export function updateSipUiCardState(
     ...updater(base),
     updatedAt: Date.now(),
   };
-  touchMapKey(contentHashes, key, meta.contentHash);
-  touchMapKey(localRevisions, key, ++nextRevision);
+  contentHashes.set(key, meta.contentHash);
   sig.set(next);
   schedulePersist(meta, key, next);
-  pruneStateEntries();
   return next;
 }
 
@@ -150,18 +107,13 @@ export async function hydrateSipUiStates(
 ): Promise<void> {
   const scopeKey = `${surface}:${scopeId || "default"}`;
   if (!force && hydratedScopes.has(scopeKey)) return;
-  touchHydratedScope(scopeKey);
-  const startRevisions = new Map(localRevisions);
+  hydratedScopes.add(scopeKey);
   try {
     const res = await sipApi.getAiCardStates({
       surface,
       scopeId: scopeId || "default",
     });
     for (const row of res.items ?? []) {
-      if (debounceTimers.has(row.cardKey)) continue;
-      if ((localRevisions.get(row.cardKey) ?? 0) > (startRevisions.get(row.cardKey) ?? 0)) {
-        continue;
-      }
       const sig = getOrCreateSignal(row.cardKey);
       let parsed: SipUiUserState = {};
       try {
@@ -169,10 +121,9 @@ export async function hydrateSipUiStates(
       } catch {
         continue;
       }
-      touchMapKey(contentHashes, row.cardKey, row.contentHash);
+      contentHashes.set(row.cardKey, row.contentHash);
       sig.set(parsed);
     }
-    pruneStateEntries();
   } catch {
     hydratedScopes.delete(scopeKey);
   }
@@ -213,26 +164,10 @@ export function recordSipUiBinding(params: {
     .catch(() => {});
 }
 
-export function getSipUiStateStatsForTest(): {
-  stateCount: number;
-  hashCount: number;
-  hydratedScopeCount: number;
-  revisionCount: number;
-} {
-  return {
-    stateCount: stateSignals.size,
-    hashCount: contentHashes.size,
-    hydratedScopeCount: hydratedScopes.size,
-    revisionCount: localRevisions.size,
-  };
-}
-
 export function resetSipUiStateForTest(): void {
   for (const timer of debounceTimers.values()) clearTimeout(timer);
   debounceTimers.clear();
   stateSignals.clear();
   contentHashes.clear();
-  localRevisions.clear();
   hydratedScopes.clear();
-  nextRevision = 0;
 }

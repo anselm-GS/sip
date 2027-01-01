@@ -1,6 +1,6 @@
 /**
  * [INPUT]: PDF.js TextLayer 读取缓存的文本、字体与页坐标。qiaomu-reader 提供 CMaps 和 WASM。Foliate、Marked 与文本解析器加载其他书籍。book-engine.css 和系统滚动条决定可视范围。
- * [OUTPUT]: 选文和按住翻屏键时拦截重复翻页。按 Foliate 当前章节索引连续生成朗读内容与 CFI，不在章节边界跳回开头。可见原句随位置回传。只有同书唯一匹配时跳转到接续原句。以 openGen 与 AbortController 隔离切书与异步回调，支持 destroy 与 pagehide 清理，HTTP PDF 直连 Range 分块流式加载，滚动离屏页按 dehydratePdfPage 回收重型层并保留尺寸与文本索引，PDF 批注先刷盘再销毁，灯箱用 AbortController 托管监听器，WeakMap 存储批注角标，text-book 章节 unload 回收 blob URL，搜索让步清理未渲染页。通过 window.nsh.postMessage 通知宿主。
+ * [OUTPUT]: 选文和按住翻屏键时拦截重复翻页。按 Foliate 当前章节索引连续生成朗读内容与 CFI，不在章节边界跳回开头。 可见原句随位置回传。只有同书唯一匹配时跳转到接续原句。PDF 按页加载笔迹和文本框，向宿主提交变更。通过 window.nsh.postMessage 通知宿主。PDF 选区遵循原字宽和行尾。PDF 封面跳过近纯白画布避免保存解码失败页。文本章节按受限 HTML 加载。换页前清除旧页偏移。videoChapterReady 单独返回当前章。视频任务独立于普通问答的长度预算。
  * [POS]: WKWebView 与 WebView2 的离线阅读画布。支持 EPUB、PDF、MOBI、AZW3、FB2、CBZ、Markdown、TXT 和 HTML。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -730,7 +730,7 @@ function makeTextBook(bytes, fileName) {
   const baseTitle = String(fileName || "Book").replace(/\.[^.]+$/, "");
   const sections = [];
   const toc = [];
-  const urls = new Map();
+  const urls = [];
 
   const wrapHtml = (title, bodyHtml) => `<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob: http: https:; style-src 'unsafe-inline' blob:; font-src data: blob: http: https:; base-uri 'none'; form-action 'none'">
@@ -820,19 +820,10 @@ function makeTextBook(bytes, fileName) {
     linear: "yes",
     load: () => {
       // .xhtml 仅作旧目录的定位键。正文和检索必须使用同一个 HTML 解析器。
-      const prev = urls.get(idx);
-      if (prev) URL.revokeObjectURL(prev);
       const blob = new Blob([sec.html], { type: "text/html;charset=utf-8" });
       const u = URL.createObjectURL(blob);
-      urls.set(idx, u);
+      urls.push(u);
       return u;
-    },
-    unload: () => {
-      const u = urls.get(idx);
-      if (u) {
-        URL.revokeObjectURL(u);
-        urls.delete(idx);
-      }
     },
     createDocument: () => new DOMParser().parseFromString(sec.html, "text/html"),
   }));
@@ -861,8 +852,8 @@ function makeTextBook(bytes, fileName) {
       return /^(?:https?:|mailto:)/i.test(String(uri || ""));
     },
     destroy() {
-      for (const u of urls.values()) URL.revokeObjectURL(u);
-      urls.clear();
+      for (const u of urls) URL.revokeObjectURL(u);
+      urls.length = 0;
     },
   };
 }
@@ -1014,13 +1005,6 @@ class SipBookController {
   constructor() {
     this.mode = null; // "foliate" | "pdf"
     this.bookId = null;
-    this.openGen = 0;
-    this.activeHostOpenGen = 0;
-    this.openAbortController = null;
-    this.pdfLoadingTask = null;
-    this.pdfLightboxAbort = null;
-    this.pdfLightboxImg = null;
-    this.pdfLightboxBlobUrl = null;
     this.fileName = "";
     this.appearance = {
       theme: "paper",
@@ -1117,7 +1101,7 @@ class SipBookController {
     this.ttsNavigatingUntil = 0;
     this.ttsNavTimer = null;
     this.userNavigatingUntil = 0;
-    this.foliateNoteBadges = new WeakMap();
+    this.foliateNoteBadges = new Map();
     this.boundaryArmedDir = 0;
     this.boundaryArmTimer = null;
     this.mediaOverlayAvailable = false;
@@ -1126,39 +1110,7 @@ class SipBookController {
     this.bindHostEvents();
   }
 
-  isStaleOpen(gen, bookId) {
-    return gen !== this.openGen || (bookId !== undefined && this.bookId !== bookId);
-  }
-
-  closePdfLightbox() {
-    if (this.pdfLightboxAbort) {
-      try { this.pdfLightboxAbort.abort(); } catch {}
-      this.pdfLightboxAbort = null;
-    }
-    if (this.pdfLightboxImg) {
-      try { this.pdfLightboxImg.removeAttribute("src"); } catch {}
-      this.pdfLightboxImg = null;
-    }
-    if (this.pdfLightboxBlobUrl) {
-      try { URL.revokeObjectURL(this.pdfLightboxBlobUrl); } catch {}
-      this.pdfLightboxBlobUrl = null;
-    }
-    document.getElementById("sip-pdf-lightbox")?.remove();
-  }
-
   destroyCurrent() {
-    this.openGen = (this.openGen || 0) + 1;
-    if (this.openAbortController) {
-      try { this.openAbortController.abort(); } catch {}
-      this.openAbortController = null;
-    }
-    // Flush any dirty debounced PDF markup save BEFORE tearing down or resetting.
-    this.pdfMarkup?.flushPendingSave?.();
-    if (this.pdfLoadingTask) {
-      const lt = this.pdfLoadingTask;
-      this.pdfLoadingTask = null;
-      try { lt.destroy?.(); } catch {}
-    }
     this.cancelResizeHighlight();
     this.activeSelection = null;
     this.foliateSearchHits = [];
@@ -1219,7 +1171,7 @@ class SipBookController {
     this.pdfSmartCandidates = [];
     this.pdfMarkup?.reset();
     this.pdfFourView?.reset();
-    this.closePdfLightbox();
+    document.getElementById("sip-pdf-lightbox")?.remove();
     if (this.pdfDoc) {
       try { this.pdfDoc.destroy(); } catch {}
       this.pdfDoc = null;
@@ -1233,40 +1185,28 @@ class SipBookController {
     this.pdfPageMeta = [];
     this.pdfLayoutMode = "";
     this.paintedFoliateCfis = new Set();
-    this.foliateNoteBadges = new WeakMap();
+    this.foliateNoteBadges.clear();
     this.activeTtsDoc = null;
     this.activeTtsRange = null;
     this.activeTtsPaintKind = null;
     this.ttsRangeMap?.clear?.();
     this.ttsHighlightSeq = (this.ttsHighlightSeq || 0) + 1;
     this.userNavigatingUntil = 0;
-    this.activeTtsSentence = "";
-    this.activeTtsPage = 0;
     hideNoteTooltip();
     document.getElementById("sip-lightbox")?.remove();
     const fHost = document.getElementById("sip-foliate-host");
     const pHost = document.getElementById("sip-pdf-host");
     if (fHost) { fHost.replaceChildren(); fHost.hidden = true; }
     if (pHost) { pHost.replaceChildren(); pHost.hidden = true; }
-    this.flushPendingBlobRevocations();
     this.mode = null;
-    this.bookId = null;
   }
 
   async openBook(cmd) {
     this.destroyCurrent();
-    const gen = this.openGen;
-    const openingBookId = cmd.bookId;
-    const hostOpenGen = cmd.openGen !== undefined ? cmd.openGen : gen;
-    this.activeHostOpenGen = hostOpenGen;
-    const abortController = new AbortController();
-    this.openAbortController = abortController;
-
     setError("");
     setLoading(true, "正在加载书籍…");
     this.userSearch = false;
-    this.bookId = openingBookId;
-    this.pdfMarkup?.bindBook?.(openingBookId);
+    this.bookId = cmd.bookId;
     this.fileName = cmd.fileName || "book.epub";
     if (cmd.appearance) this.appearance = { ...this.appearance, ...cmd.appearance };
     this.highlights = Array.isArray(cmd.highlights) ? cmd.highlights : [];
@@ -1275,55 +1215,34 @@ class SipBookController {
     try {
       const ext = String(cmd.format || this.fileName.split(".").pop() || "").toLowerCase();
       this.bookFormat = ext;
-      const isHttpUrl = typeof cmd.url === "string" && /^https?:\/\//i.test(cmd.url);
-
-      // Stream HTTP PDFs directly via PDF.js Range requests instead of downloading the whole file into memory.
-      if (ext === "pdf" && isHttpUrl) {
-        const streamed = await this.openPdfFromUrl(cmd.url, cmd, gen, openingBookId, hostOpenGen, abortController.signal);
-        if (this.isStaleOpen(gen, openingBookId)) return;
-        if (streamed) {
-          setLoading(false);
-          return;
-        }
-      }
-
-      const resp = await fetch(cmd.url, { signal: abortController.signal });
-      if (this.isStaleOpen(gen, openingBookId)) return;
+      const resp = await fetch(cmd.url);
       if (!resp.ok) throw new Error(`书籍读取失败 (HTTP ${resp.status})`);
       if (ext === "legado") {
         const manifest = await resp.json();
-        if (this.isStaleOpen(gen, openingBookId)) return;
         this.legadoManifestUrl = cmd.url;
         this.legadoManifest = manifest;
-        await this.openFoliate(null, "legado", cmd, gen, openingBookId, hostOpenGen);
+        await this.openFoliate(null, "legado", cmd);
       } else {
         const buf = await resp.arrayBuffer();
-        if (this.isStaleOpen(gen, openingBookId)) return;
         const head = new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(16, buf.byteLength)));
         const isPdf = ext === "pdf" || head.startsWith("%PDF-");
         if (isPdf) {
-          await this.openPdf(buf, cmd, gen, openingBookId, hostOpenGen);
+          await this.openPdf(buf, cmd);
         } else {
-          await this.openFoliate(buf, ext, cmd, gen, openingBookId, hostOpenGen);
+          await this.openFoliate(buf, ext, cmd);
         }
       }
-      if (this.isStaleOpen(gen, openingBookId)) return;
       setLoading(false);
     } catch (err) {
-      if (this.isStaleOpen(gen, openingBookId) || err?.name === "AbortError") return;
       setLoading(false);
       const msg = err?.message || String(err);
       setError(`无法打开书籍：${msg}`);
-      postToHost("error", { bookId: openingBookId, openGen: hostOpenGen, code: "open-failed", message: msg });
-    } finally {
-      if (this.openAbortController === abortController) {
-        this.openAbortController = null;
-      }
+      postToHost("error", { code: "open-failed", message: msg });
     }
   }
 
   // ── Foliate Engine (EPUB / MOBI / AZW3 / FB2 / CBZ / MD / TXT / HTML) ────
-  async openFoliate(arrayBuffer, ext, cmd, gen = this.openGen, openingBookId = this.bookId, hostOpenGen = this.activeHostOpenGen) {
+  async openFoliate(arrayBuffer, ext, cmd) {
     this.mode = "foliate";
     const host = document.getElementById("sip-foliate-host");
     host.hidden = false;
@@ -1333,7 +1252,7 @@ class SipBookController {
     host.replaceChildren(view);
 
     view.addEventListener("relocate", (e) => {
-      if (this.foliateView !== view || this.waterfallActive || this.isStaleOpen(gen, openingBookId)) return;
+      if (this.foliateView !== view || this.waterfallActive) return;
       this.cancelResizeHighlight();
       const d = e.detail || {};
       if (d.cfi) this.lastFoliateCfi = d.cfi;
@@ -1342,8 +1261,7 @@ class SipBookController {
         : (this.isUserNavigating() ? "user" : (d.reason || ""));
       this.readingGeneration = (this.readingGeneration || 0) + 1;
       postToHost("relocate", {
-        bookId: openingBookId,
-        openGen: hostOpenGen,
+        bookId: this.bookId,
         visibleText: d.range?.toString().trim().slice(0, 96) || "",
         cfi: d.cfi || "",
         fraction: Number.isFinite(d.fraction) ? d.fraction : 0,
@@ -1410,7 +1328,6 @@ class SipBookController {
     }
 
     await view.open(target);
-    if (this.isStaleOpen(gen, openingBookId) || this.foliateView !== view) return;
     this.applyFoliateLayout();
     view.renderer?.setStyles?.(buildSectionCss(this.appearance));
 
@@ -1426,11 +1343,8 @@ class SipBookController {
         );
       }
       view.mediaOverlay.addEventListener("highlight", (ev) => {
-        if (this.isStaleOpen(gen, openingBookId)) return;
         this.mediaOverlayPlaying = true;
         postToHost("mediaOverlayState", {
-          bookId: openingBookId,
-          openGen: hostOpenGen,
           available: true,
           playing: true,
           rate: this.mediaOverlayRate,
@@ -1438,11 +1352,8 @@ class SipBookController {
         });
       });
       view.mediaOverlay.addEventListener("error", (ev) => {
-        if (this.isStaleOpen(gen, openingBookId)) return;
         this.mediaOverlayPlaying = false;
         postToHost("mediaOverlayState", {
-          bookId: openingBookId,
-          openGen: hostOpenGen,
           available: true,
           playing: false,
           rate: this.mediaOverlayRate,
@@ -1451,8 +1362,6 @@ class SipBookController {
       });
     }
     postToHost("mediaOverlayReady", {
-      bookId: openingBookId,
-      openGen: hostOpenGen,
       available: this.mediaOverlayAvailable,
       duration: view.book?.media?.duration || "",
     });
@@ -1473,7 +1382,6 @@ class SipBookController {
     const wantWaterfall = this.appearance.readMode === "scroll" && !view.isFixedLayout;
     if (wantWaterfall) {
       await this.activateWaterfallMode(initTarget || 0, "init");
-      if (this.isStaleOpen(gen, openingBookId) || this.foliateView !== view) return;
     } else {
       const initOpts = {};
       if (initTarget) initOpts.lastLocation = initTarget;
@@ -1481,10 +1389,8 @@ class SipBookController {
       try {
         await view.init(initOpts);
       } catch {
-        if (this.isStaleOpen(gen, openingBookId) || this.foliateView !== view) return;
         try { await view.goToTextStart(); } catch { await view.goTo(0); }
       }
-      if (this.isStaleOpen(gen, openingBookId) || this.foliateView !== view) return;
       if (view.lastLocation?.cfi) this.lastFoliateCfi = view.lastLocation.cfi;
     }
 
@@ -1501,7 +1407,6 @@ class SipBookController {
     let coverDataUrl = "";
     try {
       const coverBlob = await view.book?.getCover?.();
-      if (this.isStaleOpen(gen, openingBookId) || this.foliateView !== view) return;
       if (coverBlob) {
         coverDataUrl = await new Promise((resolve) => {
           const r = new FileReader();
@@ -1509,15 +1414,13 @@ class SipBookController {
           r.onerror = () => resolve("");
           r.readAsDataURL(coverBlob);
         });
-        if (this.isStaleOpen(gen, openingBookId) || this.foliateView !== view) return;
       }
     } catch {}
 
     this.repaintFoliateHighlights();
 
     postToHost("bookLoaded", {
-      bookId: openingBookId,
-      openGen: hostOpenGen,
+      bookId: this.bookId,
       isPdf: false,
       isFixedLayout: Boolean(view.isFixedLayout),
       metadata: {
@@ -1654,14 +1557,12 @@ class SipBookController {
           this.repaintWaterfallSection(index, doc, overlayer);
         },
         onRelocate: (detail) => {
-          if (!this.waterfallActive || !this.bookId) return;
+          if (!this.waterfallActive) return;
           if (detail.cfi) this.lastFoliateCfi = detail.cfi;
           const emitReason = this.isTtsNavigating()
             ? "tts-follow"
             : (this.isUserNavigating() ? "user" : (detail.reason || "scroll"));
           postToHost("relocate", {
-            bookId: this.bookId,
-            openGen: this.activeHostOpenGen,
             cfi: detail.cfi || "",
             fraction: Number.isFinite(detail.fraction) ? detail.fraction : 0,
             page: detail.page || 1,
@@ -2303,7 +2204,7 @@ class SipBookController {
 
     if (e.key === "Escape") {
       if (document.getElementById("sip-pdf-lightbox")) {
-        this.closePdfLightbox();
+        document.getElementById("sip-pdf-lightbox")?.remove();
         e.preventDefault();
         return;
       }
@@ -2483,52 +2384,7 @@ class SipBookController {
   }
 
   // ── PDF Fixed-Layout Engine (Canvas + Official TextLayer + Zoom) ─────────
-  async openPdfFromUrl(url, cmd, gen, openingBookId, hostOpenGen, signal) {
-    this.mode = "pdf";
-    const host = document.getElementById("sip-pdf-host");
-    host.hidden = false;
-    host.replaceChildren();
-
-    const loadingTask = getDocument({
-      url,
-      rangeChunkSize: 65536,
-      disableAutoFetch: false,
-      disableStream: false,
-      useSystemFonts: true,
-      ...PDF_CMAP_OPTIONS,
-    });
-    this.pdfLoadingTask = loadingTask;
-    const onAbort = () => {
-      try { loadingTask.destroy?.(); } catch {}
-    };
-    signal?.addEventListener?.("abort", onAbort, { once: true });
-
-    let pdf;
-    try {
-      pdf = await loadingTask.promise;
-    } catch (err) {
-      signal?.removeEventListener?.("abort", onAbort);
-      if (this.pdfLoadingTask === loadingTask) this.pdfLoadingTask = null;
-      if (this.isStaleOpen(gen, openingBookId) || signal?.aborted || err?.name === "AbortError") {
-        return true;
-      }
-      // Unexpected Range/URL failure: gracefully fall back to fetch + arrayBuffer in openBook().
-      try { loadingTask.destroy?.(); } catch {}
-      return false;
-    } finally {
-      signal?.removeEventListener?.("abort", onAbort);
-      if (this.pdfLoadingTask === loadingTask) this.pdfLoadingTask = null;
-    }
-
-    if (this.isStaleOpen(gen, openingBookId)) {
-      try { pdf.destroy(); } catch {}
-      return true;
-    }
-    await this.openPdfDocument(pdf, cmd, gen, openingBookId, hostOpenGen);
-    return true;
-  }
-
-  async openPdf(arrayBuffer, cmd, gen = this.openGen, openingBookId = this.bookId, hostOpenGen = this.activeHostOpenGen) {
+  async openPdf(arrayBuffer, cmd) {
     this.mode = "pdf";
     const host = document.getElementById("sip-pdf-host");
     host.hidden = false;
@@ -2539,21 +2395,7 @@ class SipBookController {
       useSystemFonts: true,
       ...PDF_CMAP_OPTIONS,
     });
-    this.pdfLoadingTask = loadingTask;
-    let pdf;
-    try {
-      pdf = await loadingTask.promise;
-    } finally {
-      if (this.pdfLoadingTask === loadingTask) this.pdfLoadingTask = null;
-    }
-    if (this.isStaleOpen(gen, openingBookId)) {
-      try { pdf.destroy(); } catch {}
-      return;
-    }
-    await this.openPdfDocument(pdf, cmd, gen, openingBookId, hostOpenGen);
-  }
-
-  async openPdfDocument(pdf, cmd, gen = this.openGen, openingBookId = this.bookId, hostOpenGen = this.activeHostOpenGen) {
+    const pdf = await loadingTask.promise;
     this.pdfDoc = pdf;
     this.pdfTotalPages = pdf.numPages;
     this.pdfZoom = Math.max(0.5, Math.min(3.0, Number(cmd.pdfZoom) || 1.0));
@@ -2564,17 +2406,14 @@ class SipBookController {
     let metaAuthor = "";
     try {
       const m = await pdf.getMetadata();
-      if (this.isStaleOpen(gen, openingBookId)) return;
       metaTitle = String(m?.info?.Title || "").trim();
       metaAuthor = String(m?.info?.Author || "").trim();
     } catch {}
 
     this.pdfToc = await this.buildPdfOutline(pdf);
-    if (this.isStaleOpen(gen, openingBookId)) return;
 
     // Inspect first page dimensions as default template
     const firstPage = await pdf.getPage(1);
-    if (this.isStaleOpen(gen, openingBookId)) return;
     const firstVp = firstPage.getViewport({ scale: 1 });
     this.pdfPageMeta = Array.from({ length: pdf.numPages }, (_, i) => ({
       page: i + 1,
@@ -2592,10 +2431,6 @@ class SipBookController {
       c.height = Math.ceil(cvp.height);
       const ctx = c.getContext("2d");
       await firstPage.render({ canvasContext: ctx, viewport: cvp }).promise;
-      if (this.isStaleOpen(gen, openingBookId)) {
-        c.width = c.height = 0;
-        return;
-      }
       if (!isCanvasBlankWhite(ctx, c.width, c.height)) {
         coverDataUrl = c.toDataURL("image/jpeg", 0.82);
       }
@@ -2603,11 +2438,9 @@ class SipBookController {
     } catch {}
 
     await this.renderPdfLayout();
-    if (this.isStaleOpen(gen, openingBookId)) return;
 
     postToHost("bookLoaded", {
-      bookId: openingBookId,
-      openGen: hostOpenGen,
+      bookId: this.bookId,
       isPdf: true,
       isFixedLayout: true,
       metadata: { title: metaTitle, author: metaAuthor, language: "" },
@@ -2686,19 +2519,11 @@ class SipBookController {
     return urls;
   }
 
-  isPdfBlobUrlInCache(url) {
-    if (!url) return false;
-    for (const entry of this.pdfCanvasCache.values()) {
-      if (entry?.url === url) return true;
-    }
-    return false;
-  }
-
   flushPendingBlobRevocations() {
     if (!this.pdfPendingRevokeUrls.size) return;
     const mounted = this.getMountedPdfBlobUrls();
     for (const url of Array.from(this.pdfPendingRevokeUrls)) {
-      if (!mounted.has(url) && !this.isPdfBlobUrlInCache(url)) {
+      if (!mounted.has(url)) {
         this.pdfPendingRevokeUrls.delete(url);
         try { URL.revokeObjectURL(url); } catch {}
       }
@@ -2706,21 +2531,16 @@ class SipBookController {
   }
 
   clearPdfCanvasCache() {
-    const urls = [];
     for (const entry of this.pdfCanvasCache.values()) {
       if (entry?.url && entry.url.startsWith("blob:")) {
-        urls.push(entry.url);
+        this.pdfPendingRevokeUrls.add(entry.url);
       }
     }
     this.pdfCanvasCache.clear();
-    for (const u of urls) this.pdfPendingRevokeUrls.add(u);
     this.flushPendingBlobRevocations();
   }
 
   putPdfCanvasCache(key, entry) {
-    if (entry?.url) {
-      this.pdfPendingRevokeUrls.delete(entry.url);
-    }
     if (this.pdfCanvasCache.has(key)) {
       this.pdfCanvasCache.delete(key);
     }
@@ -2782,66 +2602,6 @@ class SipBookController {
     }, 140);
   }
 
-  dehydratePdfPage(pageNum) {
-    const host = document.getElementById("sip-pdf-host");
-    if (!host) return false;
-    if (this.activeSelection?.page === pageNum) return false;
-    if (this.activeTtsPage === pageNum && this.activeTtsSentence) return false;
-    if (this.pdfMarkup?.hasActiveInteractionOnPage?.(pageNum)) return false;
-
-    const shell = host.querySelector(`[data-pdf-page="${pageNum}"]`);
-    if (shell) {
-      const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
-      if (sel && !sel.isCollapsed && sel.rangeCount) {
-        try {
-          const range = sel.getRangeAt(0);
-          if (shell.contains(range.startContainer) || shell.contains(range.endContainer)) {
-            return false;
-          }
-        } catch {}
-      }
-      // Preserve exact shell dimensions to guarantee zero scroll jump.
-      if (!shell.style.width || !shell.style.height) {
-        const rect = shell.getBoundingClientRect();
-        if (!shell.style.width && rect.width > 0) shell.style.width = `${Math.round(rect.width)}px`;
-        if (!shell.style.height && rect.height > 0) shell.style.height = `${Math.round(rect.height)}px`;
-      }
-      const detachedBlobs = [];
-      shell.querySelectorAll("img.sip-pdf-page-img").forEach((img) => {
-        const src = img.getAttribute("src") || img.src || "";
-        if (src.startsWith("blob:")) detachedBlobs.push(src);
-        img.removeAttribute("src");
-        img.remove();
-      });
-      shell
-        .querySelectorAll(
-          ".sip-pdf-text-layer, .sip-pdf-link-layer, .sip-pdf-xref-layer, .sip-pdf-smart-layer, .sip-pdf-tts-layer, .sip-pdf-citation-flash-layer"
-        )
-        .forEach((el) => el.remove());
-      if (!shell.querySelector(".sip-pdf-page-placeholder")) {
-        const ph = document.createElement("div");
-        ph.className = "sip-pdf-page-placeholder";
-        ph.textContent = `第 ${pageNum} 页`;
-        shell.prepend(ph);
-      }
-      for (const blobUrl of detachedBlobs) {
-        if (!this.isPdfBlobUrlInCache(blobUrl)) {
-          this.pdfPendingRevokeUrls.add(blobUrl);
-        }
-      }
-    }
-    this.pdfRenderedPages.delete(pageNum);
-    // Drop heavy PDF.js object caches; keep lightweight string this.pdfTextCache for instant search.
-    this.pdfTextContentCache.delete(pageNum);
-    this.pdfAnnotationsCache.delete(pageNum);
-    const pageRef = this.pdfLoadedPageRefs.get(pageNum);
-    if (pageRef) {
-      try { pageRef.cleanup?.(); } catch {}
-      this.pdfLoadedPageRefs.delete(pageNum);
-    }
-    return true;
-  }
-
   evictFarPdfPages() {
     if (this.mode !== "pdf" || this.appearance.readMode !== "scroll") return;
     const host = document.getElementById("sip-pdf-host");
@@ -2850,7 +2610,7 @@ class SipBookController {
       anchorPage: this.pdfPage,
       visiblePages: this.pdfVisiblePages,
       totalPages: this.pdfTotalPages,
-      keepRadius: Math.max(DEFAULT_PDF_VIRTUAL_RADIUS, 6),
+      keepRadius: DEFAULT_PDF_VIRTUAL_RADIUS,
     });
     // Drop queued & in-flight renders outside the active virtual window
     for (const p of Array.from(this.pdfRenderQueue.keys())) {
@@ -2865,7 +2625,34 @@ class SipBookController {
     let evicted = false;
     for (const p of Array.from(this.pdfRenderedPages)) {
       if (keepSet.has(p)) continue;
-      if (this.dehydratePdfPage(p)) evicted = true;
+      if (this.activeSelection?.page === p) continue;
+      if (
+        this.pdfMarkup?.editingTextId &&
+        this.pdfMarkup.textBoxes?.some((tb) => tb.id === this.pdfMarkup.editingTextId && tb.page === p)
+      ) {
+        continue;
+      }
+      const shell = host.querySelector(`[data-pdf-page="${p}"]`);
+      if (shell) {
+        shell
+          .querySelectorAll(
+            "img.sip-pdf-page-img, .sip-pdf-text-layer, .sip-pdf-link-layer, .sip-pdf-xref-layer, .sip-pdf-smart-layer, .sip-pdf-tts-layer, .sip-pdf-citation-flash-layer"
+          )
+          .forEach((el) => el.remove());
+        if (!shell.querySelector(".sip-pdf-page-placeholder")) {
+          const ph = document.createElement("div");
+          ph.className = "sip-pdf-page-placeholder";
+          ph.textContent = `第 ${p} 页`;
+          shell.prepend(ph);
+        }
+      }
+      this.pdfRenderedPages.delete(p);
+      const pageRef = this.pdfLoadedPageRefs.get(p);
+      if (pageRef) {
+        try { pageRef.cleanup?.(); } catch {}
+        this.pdfLoadedPageRefs.delete(p);
+      }
+      evicted = true;
     }
     if (evicted) {
       this.flushPendingBlobRevocations();
@@ -3150,10 +2937,7 @@ class SipBookController {
       }
       const prevSrc = img.getAttribute("src") || "";
       img.src = imgUrl;
-      if (prevSrc && prevSrc !== imgUrl) {
-        if (prevSrc.startsWith("blob:") && !this.isPdfBlobUrlInCache(prevSrc)) {
-          this.pdfPendingRevokeUrls.add(prevSrc);
-        }
+      if (prevSrc && prevSrc !== imgUrl && this.pdfPendingRevokeUrls.size > 0) {
         this.flushPendingBlobRevocations();
       }
       // Paint saved percentage-based PDF highlights immediately (zero flash, zero zoom drift)
@@ -3377,13 +3161,8 @@ class SipBookController {
   /** High-resolution white-paper PDF page/figure lightbox with wheel zoom, pan, Esc close & Save PNG. */
   async openPdfPageLightbox(pageNum, highlightRect = null) {
     if (!this.pdfDoc) return;
-    const gen = this.openGen;
-    const openingBookId = this.bookId;
     const p = Math.max(1, Math.min(this.pdfTotalPages, Number(pageNum) || this.pdfPage || 1));
-    this.closePdfLightbox();
-    const abort = new AbortController();
-    const { signal } = abort;
-    this.pdfLightboxAbort = abort;
+    document.getElementById("sip-pdf-lightbox")?.remove();
 
     const overlay = document.createElement("div");
     overlay.id = "sip-pdf-lightbox";
@@ -3408,7 +3187,6 @@ class SipBookController {
     wrap.className = "sip-pdf-lightbox-page";
     const img = document.createElement("img");
     img.alt = `第 ${p} 页原图`;
-    this.pdfLightboxImg = img;
     wrap.appendChild(img);
 
     if (highlightRect && typeof highlightRect.x === "number") {
@@ -3452,7 +3230,7 @@ class SipBookController {
         postToHost("saveBookImage", { src: `pdf-page-${p}`, dataUrl: res.imageDataUrl });
       })
     );
-    controls.appendChild(mkBtn("关闭", () => this.closePdfLightbox()));
+    controls.appendChild(mkBtn("关闭", () => overlay.remove()));
 
     bar.appendChild(title);
     bar.appendChild(controls);
@@ -3467,7 +3245,7 @@ class SipBookController {
         ev.preventDefault();
         applyZoom(zoom + (ev.deltaY < 0 ? 0.15 : -0.15));
       },
-      { passive: false, signal }
+      { passive: false }
     );
 
     // Drag to pan
@@ -3476,57 +3254,29 @@ class SipBookController {
     let startY = 0;
     let origSL = 0;
     let origST = 0;
-    stage.addEventListener(
-      "mousedown",
-      (ev) => {
-        if (ev.button !== 0) return;
-        dragging = true;
-        startX = ev.clientX;
-        startY = ev.clientY;
-        origSL = stage.scrollLeft;
-        origST = stage.scrollTop;
-      },
-      { signal }
-    );
-    window.addEventListener(
-      "mousemove",
-      (ev) => {
-        if (!dragging || !overlay.isConnected) return;
-        stage.scrollLeft = origSL - (ev.clientX - startX);
-        stage.scrollTop = origST - (ev.clientY - startY);
-      },
-      { signal }
-    );
-    window.addEventListener(
-      "mouseup",
-      () => {
-        dragging = false;
-      },
-      { signal }
-    );
-    window.addEventListener(
-      "keydown",
-      (ev) => {
-        if (ev.key === "Escape") {
-          ev.preventDefault();
-          ev.stopPropagation();
-          this.closePdfLightbox();
-        }
-      },
-      { signal }
-    );
+    stage.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) return;
+      dragging = true;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      origSL = stage.scrollLeft;
+      origST = stage.scrollTop;
+    });
+    window.addEventListener("mousemove", (ev) => {
+      if (!dragging || !overlay.isConnected) return;
+      stage.scrollLeft = origSL - (ev.clientX - startX);
+      stage.scrollTop = origST - (ev.clientY - startY);
+    });
+    window.addEventListener("mouseup", () => {
+      dragging = false;
+    });
 
-    overlay.addEventListener(
-      "click",
-      (ev) => {
-        if (ev.target === overlay) this.closePdfLightbox();
-      },
-      { signal }
-    );
+    overlay.addEventListener("click", (ev) => {
+      if (ev.target === overlay) overlay.remove();
+    });
 
     try {
       const page = await this.pdfDoc.getPage(p);
-      if (signal.aborted || !overlay.isConnected || this.isStaleOpen(gen, openingBookId)) return;
       const baseVp = page.getViewport({ scale: 1 });
       const scale = Math.min(2.4, 2000 / Math.max(1, baseVp.width));
       const vp = page.getViewport({ scale });
@@ -3537,23 +3287,16 @@ class SipBookController {
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       await page.render({ canvasContext: ctx, viewport: vp }).promise;
-      if (signal.aborted || !overlay.isConnected || this.isStaleOpen(gen, openingBookId)) {
+      if (!overlay.isConnected) {
         canvas.width = canvas.height = 0;
         return;
       }
-      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
-      canvas.width = canvas.height = 0;
-      if (signal.aborted || !overlay.isConnected || this.isStaleOpen(gen, openingBookId)) return;
-      if (blob) {
-        const blobUrl = URL.createObjectURL(blob);
-        this.pdfLightboxBlobUrl = blobUrl;
-        img.src = blobUrl;
-      }
+      img.src = canvas.toDataURL("image/png");
       wrap.style.width = `${Math.round(baseVp.width * 1.25)}px`;
       wrap.style.height = `${Math.round(baseVp.height * 1.25)}px`;
+      canvas.width = canvas.height = 0;
       if (highlightRect && typeof highlightRect.y === "number") {
         setTimeout(() => {
-          if (signal.aborted || !overlay.isConnected) return;
           const targetY = (highlightRect.y + highlightRect.height / 2) * wrap.offsetHeight;
           stage.scrollTop = Math.max(0, targetY - stage.clientHeight / 2);
         }, 40);
@@ -4253,8 +3996,6 @@ class SipBookController {
       ? (this.pdfPage - 1) / (this.pdfTotalPages - 1)
       : 1;
     postToHost("relocate", {
-      bookId: this.bookId,
-      openGen: this.activeHostOpenGen,
       cfi: `pdf-page:${this.pdfPage}`,
       fraction,
       page: this.pdfPage,
@@ -4518,9 +4259,9 @@ class SipBookController {
       idx += 1;
     }
     if (paragraphs.length > 0) {
-      postToHost("bilingualRequest", { bookId: this.bookId, openGen: this.activeHostOpenGen, sectionKey, paragraphs });
+      postToHost("bilingualRequest", { sectionKey, paragraphs });
     } else {
-      postToHost("bilingualReady", { bookId: this.bookId, openGen: this.activeHostOpenGen, sectionKey, count: 0 });
+      postToHost("bilingualReady", { sectionKey, count: 0 });
     }
   }
 
@@ -4595,23 +4336,16 @@ class SipBookController {
     }
 
     if (this.mode === "pdf" && this.pdfDoc) {
-      const gen = this.openGen;
-      const targetBookId = this.bookId;
       const hits = [];
       const needle = q.toLowerCase();
       for (let p = 1; p <= this.pdfTotalPages && hits.length < 120; p++) {
-        if (this.isStaleOpen(gen, targetBookId) || !this.pdfDoc) return;
         let text = this.pdfTextCache.get(p);
         if (text === undefined) {
           try {
             const page = await this.pdfDoc.getPage(p);
-            if (this.isStaleOpen(gen, targetBookId) || !this.pdfDoc) return;
             const content = await page.getTextContent();
             text = pdfPageTextForAi(content.items);
             this.pdfTextCache.set(p, text);
-            if (!this.pdfRenderedPages.has(p)) {
-              try { page.cleanup?.(); } catch {}
-            }
           } catch {
             text = "";
           }
@@ -4631,11 +4365,7 @@ class SipBookController {
           pos = lower.indexOf(needle, pos + q.length);
           countOnPage++;
         }
-        if (p % 12 === 0) {
-          await new Promise((r) => setTimeout(r, 0));
-        }
       }
-      if (this.isStaleOpen(gen, targetBookId)) return;
       this.pdfSearchHits = hits;
       postToHost("searchResults", { requestId, hits, done: true });
       return;
@@ -4648,12 +4378,9 @@ class SipBookController {
     }
 
     if (this.mode === "foliate" && this.foliateView) {
-      const gen = this.openGen;
-      const targetBookId = this.bookId;
       const hits = [];
       try {
         for await (const res of this.foliateView.search({ query: q })) {
-          if (this.isStaleOpen(gen, targetBookId)) return;
           if (res === "done") break;
           if (res?.subitems) {
             for (const sub of res.subitems) {
@@ -4675,7 +4402,6 @@ class SipBookController {
       } catch (err) {
         console.warn("Foliate search error:", err);
       }
-      if (this.isStaleOpen(gen, targetBookId)) return;
       this.foliateSearchHits = hits;
       postToHost("searchResults", { requestId, hits, done: true });
     }
@@ -4683,21 +4409,16 @@ class SipBookController {
 
   async extractAiContext(mode = "auto", requestId) {
     if (this.mode === "pdf" && this.pdfDoc) {
-      const gen = this.openGen;
       const targetBookId = this.bookId;
-      const hostOpenGen = this.activeHostOpenGen;
       if (mode === "page") {
         let text = this.pdfTextCache.get(this.pdfPage);
         if (text === undefined) {
           try {
             const page = await this.pdfDoc.getPage(this.pdfPage);
-            if (this.isStaleOpen(gen, targetBookId)) return;
             const content = await page.getTextContent();
-            if (this.isStaleOpen(gen, targetBookId)) return;
             text = pdfPageTextForAi(content.items);
             if (text.replace(/\s+/g, "").length < 12) {
               const ocr = await this.getPdfPageOcr(this.pdfPage, true);
-              if (this.isStaleOpen(gen, targetBookId)) return;
               if (ocr?.text) text = ocr.text;
             }
             this.pdfTextCache.set(this.pdfPage, text);
@@ -4705,10 +4426,8 @@ class SipBookController {
             text = "";
           }
         }
-        if (this.isStaleOpen(gen, targetBookId)) return;
+        if (this.bookId !== targetBookId) return;
         postToHost("aiContextReady", {
-          bookId: targetBookId,
-          openGen: hostOpenGen,
           kind: "page",
           label: `当前页（第 ${this.pdfPage} 页）`,
           text: text || "",
@@ -4721,7 +4440,7 @@ class SipBookController {
         return;
       }
       // Full PDF extraction (deduped + bounded page/time budget + render-priority yields + page.cleanup())
-      const extractKey = `${targetBookId}:${gen}:pdfFull`;
+      const extractKey = `${targetBookId}:pdfFull`;
       if (this.pdfAiExtractPromise && this.pdfAiExtractKey === extractKey) {
         await this.pdfAiExtractPromise;
         return;
@@ -4733,7 +4452,7 @@ class SipBookController {
         const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
         let hitTimeBudget = false;
         for (let p = 1; p <= limit; p++) {
-          if (this.isStaleOpen(gen, targetBookId) || !this.pdfDoc) return;
+          if (this.bookId !== targetBookId || !this.pdfDoc) return;
           const now = typeof performance !== "undefined" ? performance.now() : Date.now();
           if (pages.length > 0 && now - startedAt > 4500) {
             hitTimeBudget = true;
@@ -4743,9 +4462,7 @@ class SipBookController {
           if (text === undefined) {
             try {
               const page = await this.pdfDoc.getPage(p);
-              if (this.isStaleOpen(gen, targetBookId) || !this.pdfDoc) return;
               const content = await page.getTextContent();
-              if (this.isStaleOpen(gen, targetBookId)) return;
               text = pdfPageTextForAi(content.items);
               this.pdfTextCache.set(p, text);
               if (!this.pdfRenderedPages.has(p)) {
@@ -4762,12 +4479,10 @@ class SipBookController {
             await new Promise((r) => setTimeout(r, 8));
           }
         }
-        if (this.isStaleOpen(gen, targetBookId)) return;
+        if (this.bookId !== targetBookId) return;
         const packed = packPdfDocumentContext(pages);
         const truncated = Boolean(packed.truncated || hitTimeBudget || this.pdfTotalPages > limit);
         postToHost("aiContextReady", {
-          bookId: targetBookId,
-          openGen: hostOpenGen,
           kind: truncated ? "pdfFullTrimmed" : "pdfFull",
           label: truncated
             ? `PDF 全文（已精简 · ${packed.pageCount} 页）`
@@ -4823,8 +4538,6 @@ class SipBookController {
         this.lastEmittedAiContextKey = contextKey;
       }
       postToHost("aiContextReady", {
-        bookId: this.bookId,
-        openGen: this.activeHostOpenGen,
         kind: "page",
         label: loc.tocItem?.label ? `当前章 · ${loc.tocItem.label}` : "当前页",
         text: pageText,
@@ -5255,24 +4968,19 @@ class SipBookController {
 
   async getPdfPageOcr(pageNum, prefetchNext = true) {
     if (!this.bookId || !pageNum) return null;
-    const gen = this.openGen;
-    const targetBookId = this.bookId;
-    const signal = this.openAbortController?.signal;
     if (this.pdfOcrCache.has(pageNum)) {
       const cached = this.pdfOcrCache.get(pageNum);
       if (prefetchNext && pageNum < this.pdfTotalPages && !this.pdfOcrCache.has(pageNum + 1)) {
-        void fetch(`/ocr?bookId=${encodeURIComponent(targetBookId)}&page=${pageNum + 1}&prefetch=0`, { signal }).catch(() => {});
+        void fetch(`/ocr?bookId=${encodeURIComponent(this.bookId)}&page=${pageNum + 1}&prefetch=0`).catch(() => {});
       }
       return cached;
     }
     try {
       const resp = await fetch(
-        `/ocr?bookId=${encodeURIComponent(targetBookId)}&page=${pageNum}&prefetch=${prefetchNext ? 1 : 0}`,
-        { signal }
+        `/ocr?bookId=${encodeURIComponent(this.bookId)}&page=${pageNum}&prefetch=${prefetchNext ? 1 : 0}`
       );
-      if (this.isStaleOpen(gen, targetBookId) || !resp.ok) return null;
+      if (!resp.ok) return null;
       const data = await resp.json();
-      if (this.isStaleOpen(gen, targetBookId)) return null;
       if (data && data.supported !== false) {
         this.pdfOcrCache.set(pageNum, data);
       }
@@ -5727,9 +5435,6 @@ class SipBookController {
       case "openBook":
         void this.openBook(msg);
         break;
-      case "destroy":
-        this.destroyCurrent();
-        break;
       case "resumeQuote":
         void this.resumeQuote(msg);
         break;
@@ -5771,7 +5476,7 @@ class SipBookController {
         this.pdfMarkup?.setConfig(msg);
         break;
       case "loadPdfMarkup":
-        this.pdfMarkup?.loadState(msg, msg.bookId || this.bookId);
+        this.pdfMarkup?.loadState(msg);
         break;
       case "pdfMarkupUndo":
         this.pdfMarkup?.undo();
@@ -6125,12 +5830,6 @@ window.addEventListener("mouseup", (e) => {
       controller.emitPdfSelection(pageNum, textLayer, shell, e.detail);
     }, 15);
   }
-});
-
-// Flush pending markup saves and release PDF/Foliate resources on page hide / navigation away
-window.addEventListener("pagehide", () => {
-  controller.pdfMarkup?.flushPendingSave?.();
-  controller.destroyCurrent();
 });
 
 // Notify host that canvas engine is ready

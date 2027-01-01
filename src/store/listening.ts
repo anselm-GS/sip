@@ -70,14 +70,10 @@ export function listeningSession(p:{
         stopped=last;
         last=-1;
         p.toggle();waiting=true;
-        const epId=id();
         shadowTriggerSignal.set({
           idx: stopped,
           text: row.text,
           duration: Math.max(1, row.end - row.start),
-          start: row.start,
-          end: row.end,
-          ...(epId ? { episodeId: epId } : {}),
           nonce: Date.now(),
         });
         return;

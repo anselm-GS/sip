@@ -19,7 +19,6 @@ pub fn open(path: &Path) -> Result<Connection> {
         PRAGMA temp_store=MEMORY;
         PRAGMA cache_size=-16000;
         PRAGMA mmap_size=67108864;
-        PRAGMA journal_size_limit=33554432;
         CREATE TABLE IF NOT EXISTS shows(
             id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, author TEXT, cover TEXT,
             feed_url TEXT NOT NULL, link TEXT, description TEXT, updated_at INTEGER NOT NULL DEFAULT 0);
@@ -35,11 +34,14 @@ pub fn open(path: &Path) -> Result<Connection> {
             episode_id TEXT PRIMARY KEY, source TEXT NOT NULL, language TEXT NOT NULL, segments TEXT NOT NULL, created_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS blobs(
             episode_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(episode_id, kind));
-        CREATE TABLE IF NOT EXISTS episode_favorites_table(
-            episode_id TEXT PRIMARY KEY, saved_at INTEGER NOT NULL DEFAULT 0);
-        -- 每个连接直接读取物化收藏表；set_blob/update_blob/delete_blob/apply_sync_blob_raw 事务内同步。
+        -- 每个连接直接读取原收藏。重复 ID 取最后收藏时间，不复制用户数据。
         CREATE TEMP VIEW episode_favorites AS
-            SELECT episode_id, saved_at FROM episode_favorites_table;
+            SELECT json_extract(j.value, '$.id') AS episode_id,
+                   MAX(COALESCE(CAST(json_extract(j.value, '$.at') AS INTEGER), 0)) AS saved_at
+            FROM blobs b, json_each(CASE WHEN json_valid(b.data) THEN b.data ELSE '[]' END) j
+            WHERE b.episode_id='_app' AND b.kind='favorites'
+              AND j.type='object' AND json_type(j.value, '$.id')='text'
+            GROUP BY 1;
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS tr_cache(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         -- Time actually spent listening (playing, not seeking), per local day and hour, for 我的收听.
@@ -71,9 +73,6 @@ pub fn open(path: &Path) -> Result<Connection> {
     if !has_watched {
         conn.execute_batch("ALTER TABLE episodes ADD COLUMN watched_override TEXT;")?;
     }
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_episodes_show_stats_cover ON episodes(show_id, published, progress, duration, watched_override);",
-    )?;
     let has_origin: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='origin'", [], |r| r.get::<_, i64>(0))? > 0;
     if !has_origin {
         conn.execute_batch(
@@ -110,54 +109,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     if !has_seen {
         conn.execute_batch("ALTER TABLE shows ADD COLUMN seen_at INTEGER; UPDATE shows SET seen_at=CAST(strftime('%s','now') AS INTEGER)*1000;")?;
     }
-    let fav_raw: Option<String> = conn
-        .query_row(
-            "SELECT data FROM blobs WHERE episode_id='_app' AND kind='favorites'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    sync_episode_favorites(&conn, fav_raw.as_deref())?;
     Ok(conn)
-}
-
-/// Rebuilds `episode_favorites_table` from the raw `_app`/`favorites` JSON blob.
-/// Corrupt or non-array blobs clear the materialized table while leaving the raw blob untouched
-/// so `delete_show` continues to guard unreadable favorites separately.
-fn sync_episode_favorites(conn: &Connection, raw: Option<&str>) -> Result<()> {
-    conn.execute("DELETE FROM episode_favorites_table", [])?;
-    let Some(raw) = raw else {
-        return Ok(());
-    };
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Ok(());
-    };
-    let mut dedup: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-    for item in items {
-        let Some(obj) = item.as_object() else { continue };
-        let Some(id) = obj.get("id").and_then(|v| v.as_str()) else { continue };
-        let at = obj
-            .get("at")
-            .and_then(|v| {
-                v.as_i64()
-                    .or_else(|| v.as_f64().map(|f| f as i64))
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
-            })
-            .unwrap_or(0);
-        dedup
-            .entry(id.to_string())
-            .and_modify(|cur| *cur = (*cur).max(at))
-            .or_insert(at);
-    }
-    if !dedup.is_empty() {
-        let mut st = conn.prepare_cached(
-            "INSERT OR REPLACE INTO episode_favorites_table(episode_id, saved_at) VALUES(?1, ?2)",
-        )?;
-        for (id, at) in dedup {
-            st.execute(params![id, at])?;
-        }
-    }
-    Ok(())
 }
 
 pub fn upsert_show(conn: &Connection, s: &Show) -> Result<()> {
@@ -440,29 +392,13 @@ const IS_WATCHED_SQL: &str = "(COALESCE(e.watched_override, '') = 'done' OR (e.w
 pub fn list_shows(conn: &Connection) -> Result<Vec<Show>> {
     let sql = format!(
         "SELECT s.id,s.kind,s.title,s.author,s.cover,s.feed_url,s.link,s.description,s.updated_at,
-         COALESCE(st.unplayed, 0),
-         COALESCE(st.new_count, 0)
-         FROM shows s
-         LEFT JOIN (
-             SELECT e.show_id,
-                    SUM(CASE WHEN NOT {IS_WATCHED_SQL} THEN 1 ELSE 0 END) AS unplayed,
-                    SUM(CASE WHEN e.progress=0 AND NOT {IS_WATCHED_SQL} AND e.published > COALESCE(sh.seen_at, 0) THEN 1 ELSE 0 END) AS new_count
-             FROM episodes e
-             JOIN shows sh ON sh.id = e.show_id
-             WHERE sh.kind != 'single'
-             GROUP BY e.show_id
-         ) st ON st.show_id = s.id
-         WHERE s.kind != 'single' ORDER BY s.title COLLATE NOCASE"
+         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id AND NOT {IS_WATCHED_SQL}),
+         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id AND e.progress=0 AND NOT {IS_WATCHED_SQL} AND e.published > COALESCE(s.seen_at, 0))
+         FROM shows s WHERE s.kind != 'single' ORDER BY s.title COLLATE NOCASE"
     );
     let mut st = conn.prepare(&sql)?;
     let rows = st.query_map([], show_from)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
-}
-
-/// Counts episodes in `show_id` that are not yet marked or inferred as watched.
-pub fn count_show_unplayed(conn: &Connection, show_id: &str) -> Result<i64> {
-    let sql = format!("SELECT COUNT(*) FROM episodes e WHERE e.show_id = ?1 AND NOT {IS_WATCHED_SQL}");
-    Ok(conn.query_row(&sql, [show_id], |r| r.get(0))?)
 }
 
 /// Marks a show as opened now so its `new_count` badge resets.
@@ -968,25 +904,6 @@ pub fn is_synced_blob(episode_id: &str, kind: &str) -> bool {
 }
 
 pub fn set_blob(conn: &Connection, id: &str, kind: &str, data: &str) -> Result<()> {
-    if id == "_app" && kind == "favorites" {
-        conn.execute_batch("SAVEPOINT sip_fav_sync;")?;
-        let res = (|| -> Result<()> {
-            conn.execute("INSERT OR REPLACE INTO blobs(episode_id,kind,data) VALUES(?1,?2,?3)", params![id, kind, data])?;
-            conn.execute(
-                "INSERT OR REPLACE INTO sync_blobs(episode_id,kind,updated_at) VALUES(?1,?2,?3)",
-                params![id, kind, now_ms()],
-            )?;
-            sync_episode_favorites(conn, Some(data))?;
-            Ok(())
-        })();
-        return match res {
-            Ok(()) => Ok(conn.execute_batch("RELEASE SAVEPOINT sip_fav_sync;")?),
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT sip_fav_sync; RELEASE SAVEPOINT sip_fav_sync;");
-                Err(e)
-            }
-        };
-    }
     conn.execute("INSERT OR REPLACE INTO blobs(episode_id,kind,data) VALUES(?1,?2,?3)", params![id, kind, data])?;
     if is_synced_blob(id, kind) {
         conn.execute(
@@ -998,21 +915,6 @@ pub fn set_blob(conn: &Connection, id: &str, kind: &str, data: &str) -> Result<(
 }
 
 pub fn delete_blob(conn: &Connection, id: &str, kind: &str) -> Result<()> {
-    if id == "_app" && kind == "favorites" {
-        conn.execute_batch("SAVEPOINT sip_fav_del;")?;
-        let res = (|| -> Result<()> {
-            conn.execute("DELETE FROM blobs WHERE episode_id=?1 AND kind=?2", params![id, kind])?;
-            sync_episode_favorites(conn, None)?;
-            Ok(())
-        })();
-        return match res {
-            Ok(()) => Ok(conn.execute_batch("RELEASE SAVEPOINT sip_fav_del;")?),
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT sip_fav_del; RELEASE SAVEPOINT sip_fav_del;");
-                Err(e)
-            }
-        };
-    }
     conn.execute("DELETE FROM blobs WHERE episode_id=?1 AND kind=?2", params![id, kind])?;
     Ok(())
 }
@@ -1033,9 +935,6 @@ where
             "INSERT OR REPLACE INTO sync_blobs(episode_id,kind,updated_at) VALUES(?1,?2,?3)",
             params![id, kind, now_ms()],
         )?;
-    }
-    if id == "_app" && kind == "favorites" {
-        sync_episode_favorites(&tx, Some(&next))?;
     }
     tx.commit()?;
     Ok(next)
@@ -1219,28 +1118,6 @@ pub fn apply_sync_blob_raw(
     data: &str,
     updated_at: i64,
 ) -> Result<()> {
-    if episode_id == "_app" && kind == "favorites" {
-        conn.execute_batch("SAVEPOINT sip_fav_sync_raw;")?;
-        let res = (|| -> Result<()> {
-            conn.execute(
-                "INSERT OR REPLACE INTO blobs(episode_id,kind,data) VALUES(?1,?2,?3)",
-                params![episode_id, kind, data],
-            )?;
-            conn.execute(
-                "INSERT OR REPLACE INTO sync_blobs(episode_id,kind,updated_at) VALUES(?1,?2,?3)",
-                params![episode_id, kind, updated_at],
-            )?;
-            sync_episode_favorites(conn, Some(data))?;
-            Ok(())
-        })();
-        return match res {
-            Ok(()) => Ok(conn.execute_batch("RELEASE SAVEPOINT sip_fav_sync_raw;")?),
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT sip_fav_sync_raw; RELEASE SAVEPOINT sip_fav_sync_raw;");
-                Err(e)
-            }
-        };
-    }
     conn.execute(
         "INSERT OR REPLACE INTO blobs(episode_id,kind,data) VALUES(?1,?2,?3)",
         params![episode_id, kind, data],
@@ -1803,83 +1680,5 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].feed_url, "https://example.com/TrFeed.xml");
         assert!(rows[0].deleted_at.is_some());
-    }
-
-    #[test]
-    fn list_shows_and_count_show_unplayed_match_semantics() -> Result<()> {
-        let mut conn = open(Path::new(":memory:"))?;
-        let s1 = Show { id: "s1".into(), kind: "podcast".into(), title: "Alpha".into(), feed_url: "u1".into(), ..Default::default() };
-        let s2 = Show { id: "s2".into(), kind: "podcast".into(), title: "Beta".into(), feed_url: "u2".into(), ..Default::default() };
-        let single = Show { id: "single".into(), kind: "single".into(), title: "Single".into(), feed_url: "u0".into(), ..Default::default() };
-        upsert_show(&conn, &s1)?;
-        upsert_show(&conn, &s2)?;
-        upsert_show(&conn, &single)?;
-        conn.execute("UPDATE shows SET seen_at=1000 WHERE id='s1'", [])?;
-        upsert_episodes(
-            &mut conn,
-            &[
-                Episode { id: "e1".into(), show_id: "s1".into(), guid: "g1".into(), title: "new".into(), published: Some(2000), duration: Some(600.0), progress: 0.0, ..Default::default() },
-                Episode { id: "e2".into(), show_id: "s1".into(), guid: "g2".into(), title: "old".into(), published: Some(500), duration: Some(600.0), progress: 120.0, ..Default::default() },
-                Episode { id: "e3".into(), show_id: "s1".into(), guid: "g3".into(), title: "done".into(), published: Some(3000), duration: Some(600.0), progress: 590.0, ..Default::default() },
-                Episode { id: "e4".into(), show_id: "s1".into(), guid: "g4".into(), title: "override_done".into(), published: Some(3000), duration: Some(600.0), progress: 0.0, ..Default::default() },
-                Episode { id: "e5".into(), show_id: "single".into(), guid: "g5".into(), title: "single".into(), published: Some(3000), duration: Some(600.0), progress: 0.0, ..Default::default() },
-            ],
-        )?;
-        set_progress(&conn, "e2", 120.0)?;
-        set_progress(&conn, "e3", 590.0)?;
-        set_watched(&conn, "e4", Some("done"))?;
-
-        let shows = list_shows(&conn)?;
-        assert_eq!(shows.len(), 2);
-        let alpha = shows.iter().find(|s| s.id == "s1").unwrap();
-        let beta = shows.iter().find(|s| s.id == "s2").unwrap();
-        assert_eq!(alpha.unplayed, 2);
-        assert_eq!(alpha.new_count, 1);
-        assert_eq!(beta.unplayed, 0);
-        assert_eq!(beta.new_count, 0);
-        assert_eq!(count_show_unplayed(&conn, "s1")?, alpha.unplayed);
-        assert_eq!(count_show_unplayed(&conn, "s2")?, beta.unplayed);
-        Ok(())
-    }
-
-    #[test]
-    fn episode_favorites_table_syncs_across_mutations_and_corrupt_blob() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let db_path = dir.path().join("favs.db");
-        let mut conn = open(&db_path)?;
-
-        let read_view = |c: &Connection| -> Vec<(String, i64)> {
-            let mut st = c.prepare("SELECT episode_id, saved_at FROM episode_favorites ORDER BY episode_id").unwrap();
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
-        };
-
-        // set_blob add + dedup max saved_at
-        set_blob(&conn, "_app", "favorites", r#"[{"id":"b","at":10},{"id":"a","at":5},{"id":"b","at":25}]"#)?;
-        assert_eq!(read_view(&conn), vec![("a".into(), 5), ("b".into(), 25)]);
-
-        // update_blob remove
-        update_blob(&mut conn, "_app", "favorites", |_| Ok(r#"[{"id":"b","at":30}]"#.into()))?;
-        assert_eq!(read_view(&conn), vec![("b".into(), 30)]);
-
-        // apply_sync_blob_raw overwrite
-        apply_sync_blob_raw(&conn, "_app", "favorites", r#"[{"id":"c","at":99}]"#, 123)?;
-        assert_eq!(read_view(&conn), vec![("c".into(), 99)]);
-
-        // corrupt blob clears materialized table but preserves raw blob
-        set_blob(&conn, "_app", "favorites", "[broken")?;
-        assert!(read_view(&conn).is_empty());
-        assert_eq!(get_blob(&conn, "_app", "favorites")?.as_deref(), Some("[broken"));
-
-        // delete_blob clears table
-        set_blob(&conn, "_app", "favorites", r#"[{"id":"d","at":7}]"#)?;
-        assert_eq!(read_view(&conn), vec![("d".into(), 7)]);
-        drop(conn);
-
-        // reopen backfills materialized table from blob
-        let reopened = open(&db_path)?;
-        assert_eq!(read_view(&reopened), vec![("d".into(), 7)]);
-        delete_blob(&reopened, "_app", "favorites")?;
-        assert!(read_view(&reopened).is_empty());
-        Ok(())
     }
 }

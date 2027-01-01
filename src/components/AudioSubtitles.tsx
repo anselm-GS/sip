@@ -64,7 +64,7 @@ function audioTrack(props: AudioTimeline, compact: () => boolean) {
     return lo;
   });
   const cues = (i: number) => audioCues(
-    props.lines()[i], props.detail().zh?.[i], props.detail().study, compact(), true,
+    props.lines()[i], props.detail().zh?.[i], props.detail().study, compact(),
   );
   const current = computed(() => cues(row()));
   const following = computed(() => cues(row() + 1));
@@ -511,7 +511,7 @@ export function podcastDesktopCaption(
     const det = detail();
     if (!det) return [];
     const r = row();
-    return audioCues(lines()[r], det.zh?.[r], det.study, true, true);
+    return audioCues(lines()[r], det.zh?.[r], det.study, true);
   });
   const piece = computed(() => {
     const parts = current();

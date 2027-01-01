@@ -300,10 +300,6 @@ fn trim_rolling_overlap(prev: &str, cur: &str) -> Option<String> {
     None
 }
 
-fn norm_char_count(s: &str) -> usize {
-    s.chars().filter(|c| c.is_alphanumeric()).count()
-}
-
 /// Drops music cues, rolling cue duplicates, repetition loops, and lines Whisper invents over silence.
 pub fn clean(segments: Vec<Segment>) -> Vec<Segment> {
     static MUSIC: once_cell::sync::Lazy<Regex> =
@@ -320,7 +316,7 @@ pub fn clean(segments: Vec<Segment>) -> Vec<Segment> {
         if text.is_empty() || MUSIC.is_match(&text) || is_repetition_loop(&text) {
             continue;
         }
-        let mut s_words = s.words.map(|ws| {
+        let words = s.words.map(|ws| {
             ws.into_iter()
                 .filter_map(|mut w| {
                     let cleaned = w.w.replace('\u{FFFD}', "");
@@ -334,20 +330,20 @@ pub fn clean(segments: Vec<Segment>) -> Vec<Segment> {
                 })
                 .collect::<Vec<_>>()
         }).filter(|ws| !ws.is_empty());
-        let mut s_start = s.start;
+        let s = Segment { words, ..s };
         let low = text.to_lowercase();
         if s.end - s.start < 4.0 && text.chars().count() < 30 && HALLUCINATIONS.iter().any(|h| low.contains(h)) {
             continue;
         }
         if let Some(prev) = out.last_mut() {
-            if prev.text == text && s_start - prev.end <= 4.0 {
+            if prev.text == text {
                 continue;
             }
-            if s_start - prev.start < 6.0 {
-                if (s_start - prev.start).abs() < 0.25 && text.starts_with(&prev.text) && text.len() > prev.text.len() {
+            if s.start - prev.start < 6.0 {
+                if (s.start - prev.start).abs() < 0.25 && text.starts_with(&prev.text) && text.len() > prev.text.len() {
                     prev.text = text;
                     prev.end = prev.end.max(s.end);
-                    if s_words.is_some() { prev.words = s_words; }
+                    if s.words.is_some() { prev.words = s.words; }
                     continue;
                 }
                 if let Some(trimmed) = trim_rolling_overlap(&prev.text, &text) {
@@ -355,47 +351,11 @@ pub fn clean(segments: Vec<Segment>) -> Vec<Segment> {
                         prev.end = prev.end.max(s.end);
                         continue;
                     }
-                    let stripped_norm = norm_char_count(&text).saturating_sub(norm_char_count(&trimmed));
-                    if stripped_norm > 0 {
-                        if let Some(ws) = s_words.take() {
-                            let mut seen = 0usize;
-                            let mut kept = Vec::new();
-                            for w in ws {
-                                if seen >= stripped_norm {
-                                    kept.push(w);
-                                } else {
-                                    let wn = norm_char_count(&w.w);
-                                    seen += wn;
-                                    if seen > stripped_norm {
-                                        let skip_n = wn - (seen - stripped_norm);
-                                        let tail: String = w.w.chars().scan(0usize, |acc, c| {
-                                            if *acc >= skip_n {
-                                                Some(Some(c))
-                                            } else {
-                                                if c.is_alphanumeric() { *acc += 1; }
-                                                Some(None)
-                                            }
-                                        }).flatten().collect();
-                                        let tail = tail.trim().to_string();
-                                        if !tail.is_empty() {
-                                            kept.push(WordTiming { w: tail, sb: None, eb: None, ..w });
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(first) = kept.first() {
-                                if first.s.is_finite() && first.s >= s_start && first.s <= s.end {
-                                    s_start = first.s;
-                                }
-                            }
-                            s_words = (!kept.is_empty()).then_some(kept);
-                        }
-                    }
                     text = trimmed;
                 }
             }
         }
-        out.push(Segment { text, words: s_words, start: s_start, ..s });
+        out.push(Segment { text, ..s });
     }
     out
 }
@@ -432,26 +392,13 @@ pub fn resegment(segments: Vec<Segment>) -> Vec<Segment> {
                     out.push(cur.take().unwrap());
                     cur = Some(s);
                 } else {
-                    let byte_off = c.text.len();
-                    let sep_len = if !cjk { c.text.push(' '); 1 } else { 0 };
-                    let rebase = byte_off + sep_len;
+                    if !cjk { c.text.push(' '); }
                     c.text.push_str(&s.text);
                     c.end = c.end.max(s.end);
                     match (&mut c.words, s.words) {
-                        (Some(cw), Some(mut sw)) => {
-                            let rebase_u32 = u32::try_from(rebase).ok();
-                            for w in &mut sw {
-                                if let (Some(sb), Some(eb), Some(off)) = (w.sb, w.eb, rebase_u32) {
-                                    w.sb = sb.checked_add(off);
-                                    w.eb = eb.checked_add(off);
-                                }
-                            }
-                            cw.extend(sw);
-                        }
-                        (Some(_), None) | (None, Some(_)) => {
-                            c.words = None;
-                        }
-                        (None, None) => {}
+                        (Some(cw), Some(sw)) => cw.extend(sw),
+                        (None, Some(sw)) => c.words = Some(sw),
+                        _ => {}
                     }
                 }
             }
@@ -715,94 +662,6 @@ mod tests {
         assert_eq!(ws.len(), 2);
         assert_eq!(ws[0].w, "你好");
         assert_eq!(ws[1].w, "世界");
-    }
-
-    #[test]
-    fn clean_trims_overlap_words_and_keeps_spaced_repeats() {
-        let segs = vec![
-            Segment {
-                speaker: None,
-                start: 0.0,
-                end: 2.0,
-                text: "hello world".into(),
-                words: Some(vec![
-                    WordTiming::new(0.0, 0.9, "hello".into()),
-                    WordTiming::new(1.0, 1.9, "world".into()),
-                ]),
-            },
-            Segment {
-                speaker: None,
-                start: 1.9,
-                end: 4.5,
-                text: "hello world next phrase".into(),
-                words: Some(vec![
-                    WordTiming::new(1.9, 2.2, "hello".into()),
-                    WordTiming::new(2.2, 2.5, "world".into()),
-                    WordTiming::new(2.8, 3.5, "next".into()),
-                    WordTiming::new(3.6, 4.4, "phrase".into()),
-                ]),
-            },
-            // Same text within 4s -> deduped
-            Segment { speaker: None, start: 6.0, end: 7.0, text: "next phrase".into(), words: None },
-            // Same text >4s later -> kept
-            Segment { speaker: None, start: 12.0, end: 13.0, text: "next phrase".into(), words: None },
-        ];
-        let cleaned = clean(segs);
-        assert_eq!(cleaned.len(), 3);
-        assert_eq!(cleaned[1].text, "next phrase");
-        assert!((cleaned[1].start - 2.8).abs() < 1e-6);
-        let ws = cleaned[1].words.as_ref().unwrap();
-        assert_eq!(ws.len(), 2);
-        assert_eq!(ws[0].w, "next");
-        assert_eq!(cleaned[2].text, "next phrase");
-        assert!((cleaned[2].start - 12.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn resegment_rebases_word_bytes_and_drops_mixed_words() {
-        let segs = vec![
-            Segment {
-                speaker: None,
-                start: 0.0,
-                end: 1.0,
-                text: "Hello".into(),
-                words: Some(vec![WordTiming { s: 0.0, e: 1.0, w: "Hello".into(), score: None, sb: Some(0), eb: Some(5) }]),
-            },
-            Segment {
-                speaker: None,
-                start: 1.1,
-                end: 2.0,
-                text: "world".into(),
-                words: Some(vec![WordTiming { s: 1.1, e: 2.0, w: "world".into(), score: None, sb: Some(0), eb: Some(5) }]),
-            },
-        ];
-        let merged = resegment(segs);
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].text, "Hello world");
-        let ws = merged[0].words.as_ref().unwrap();
-        assert_eq!(ws[1].sb, Some(6));
-        assert_eq!(ws[1].eb, Some(11));
-        assert_eq!(&merged[0].text[6..11], "world");
-
-        let mixed = vec![
-            Segment {
-                speaker: None,
-                start: 0.0,
-                end: 1.0,
-                text: "Hello".into(),
-                words: Some(vec![WordTiming::new(0.0, 1.0, "Hello".into())]),
-            },
-            Segment {
-                speaker: None,
-                start: 1.1,
-                end: 2.0,
-                text: "world".into(),
-                words: None,
-            },
-        ];
-        let merged_mixed = resegment(mixed);
-        assert_eq!(merged_mixed.len(), 1);
-        assert!(merged_mixed[0].words.is_none());
     }
 }
 

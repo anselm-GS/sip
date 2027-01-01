@@ -65,26 +65,16 @@ const saving=signal(false);
 const failed=signal(false);
 let version=0;
 
-const MAX_ATLAS_CACHE = 500;
 const atlasCache = new Map<string, Promise<WordAtlasEntry>>();
 export function fetchWordAtlasCached(term: string): Promise<WordAtlasEntry> {
   const key = term.trim().toLowerCase();
   if (!key) return Promise.resolve({ found: false });
   const existing = atlasCache.get(key);
-  if (existing) {
-    atlasCache.delete(key);
-    atlasCache.set(key, existing);
-    return existing;
-  }
+  if (existing) return existing;
   const req = sipApi.lookupWordAtlas(key).catch(() => {
-    if (atlasCache.get(key) === req) atlasCache.delete(key);
+    atlasCache.delete(key);
     return { found: false } as WordAtlasEntry;
   });
-  while (atlasCache.size >= MAX_ATLAS_CACHE) {
-    const oldest = atlasCache.keys().next().value;
-    if (oldest !== undefined) atlasCache.delete(oldest);
-    else break;
-  }
   atlasCache.set(key, req);
   return req;
 }

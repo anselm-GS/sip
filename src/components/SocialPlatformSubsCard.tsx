@@ -1,10 +1,10 @@
 /**
- * [INPUT]: depends on nsh primitives (computed, List, signal, Text, View), nsh/base (Input), nsh/desktop (Menu), appStore (deletePersonalFeedById, feedFolders, notify, personalFeeds, sipSettings, subscribeSmart, toggleMuteSocialFeed, updatePersonalFeedMeta), socialMeta (formatDisplaySocialHandle, platformBadgeMeta), FeedGroups (openSubscriptionManager), SocialAvatar, SipButton, and Icons
- * [OUTPUT]: exports SocialPlatformSubsCard inline per-platform subscription manager with virtualized List, instant add, search filter, group switching, mute toggle, unsubscribe, and jump to SubscriptionManager
+ * [INPUT]: depends on nsh primitives (computed, signal, Scroll, Text, View), nsh/base (Input), nsh/desktop (Menu), appStore (deletePersonalFeedById, feedFolders, notify, personalFeeds, sipSettings, subscribeSmart, toggleMuteSocialFeed, updatePersonalFeedMeta), socialMeta (formatDisplaySocialHandle, platformBadgeMeta), FeedGroups (openSubscriptionManager), SocialAvatar, SipButton, and Icons
+ * [OUTPUT]: exports SocialPlatformSubsCard inline per-platform subscription manager with instant add, search filter, group switching, mute toggle, unsubscribe, and jump to SubscriptionManager
  * [POS]: Shared inline subscription management card mounted inside each platform tab of SettingsSocialPanel
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { computed, List, signal, Text, View } from "nsh";
+import { computed, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import {
@@ -239,121 +239,119 @@ export function SocialPlatformSubsCard(props: SocialPlatformSubsCardProps) {
             </View>
           }
         >
-          <List
-            testID="social-platform-subs-list"
+          <Scroll
             class="rounded-xl border border-border bg-sidebar"
-            style={{ height: Math.min(284, Math.max(56, filteredFeeds().length * 56)) }}
-            each={filteredFeeds()}
-            estimatedItemSize={56}
-            keyExtractor={(f) => f.id}
+            style={filteredFeeds().length > 6 ? { height: 284 } : undefined}
           >
-            {(feed, idx) => {
-              const isMuted = () => mutedSet().has(feed().id);
-              const platMeta = () => platformBadgeMeta(feed().platform);
-              const groupLabel = () => {
-                const g = feed().groupName || "未分组";
-                return Array.from(g).length > 8 ? `${Array.from(g).slice(0, 7).join("")}…` : g;
-              };
-              return (
-                <View
-                  testID={`social-sub-row-${feed().id}`}
-                  style={{ minHeight: 56 }}
-                  class={
-                    idx() > 0
-                      ? "flex-row items-center justify-between gap-2.5 px-3 py-2 border-t border-border hover:bg-accent"
-                      : "flex-row items-center justify-between gap-2.5 px-3 py-2 hover:bg-accent"
-                  }
-                >
-                  <View class="flex-row items-center gap-2.5 flex-1 min-w-0">
-                    <SocialAvatar
-                      avatar={feed().avatarUrl}
-                      author={feed().title}
-                      platform={feed().platform}
-                      size={26}
-                      showPlatformBadge={Boolean(props.showPlatformBadge)}
-                      ringBgClass="border-sidebar"
-                    />
-                    <View class="flex-1 min-w-0 gap-0.5">
-                      <View class="flex-row items-center gap-1.5">
-                        <Text class="text-[12.5px] font-medium text-foreground line-clamp-1">
-                          {feed().title}
-                        </Text>
-                        <If when={Boolean(feed().lastError)}>
-                          <View
-                            class="rounded-full bg-amber-500"
-                            style={{ width: 6, height: 6, flexShrink: 0 }}
-                          />
-                        </If>
-                        <If when={isMuted()}>
-                          <View class="rounded bg-secondary px-1.5 py-0.5">
-                            <Text class="text-[10px] text-muted-foreground">已静默</Text>
+            <View>
+              <Each of={filteredFeeds()}>
+                {(feed, idx) => {
+                  const isMuted = () => mutedSet().has(feed().id);
+                  const platMeta = () => platformBadgeMeta(feed().platform);
+                  const groupLabel = () => {
+                    const g = feed().groupName || "未分组";
+                    return Array.from(g).length > 8 ? `${Array.from(g).slice(0, 7).join("")}…` : g;
+                  };
+                  return (
+                    <View
+                      class={
+                        idx() > 0
+                          ? "flex-row items-center justify-between gap-2.5 px-3 py-2 border-t border-border hover:bg-accent"
+                          : "flex-row items-center justify-between gap-2.5 px-3 py-2 hover:bg-accent"
+                      }
+                    >
+                      <View class="flex-row items-center gap-2.5 flex-1 min-w-0">
+                        <SocialAvatar
+                          avatar={feed().avatarUrl}
+                          author={feed().title}
+                          platform={feed().platform}
+                          size={26}
+                          showPlatformBadge={Boolean(props.showPlatformBadge)}
+                          ringBgClass="border-sidebar"
+                        />
+                        <View class="flex-1 min-w-0 gap-0.5">
+                          <View class="flex-row items-center gap-1.5">
+                            <Text class="text-[12.5px] font-medium text-foreground line-clamp-1">
+                              {feed().title}
+                            </Text>
+                            <If when={Boolean(feed().lastError)}>
+                              <View
+                                class="rounded-full bg-amber-500"
+                                style={{ width: 6, height: 6, flexShrink: 0 }}
+                              />
+                            </If>
+                            <If when={isMuted()}>
+                              <View class="rounded bg-secondary px-1.5 py-0.5">
+                                <Text class="text-[10px] text-muted-foreground">已静默</Text>
+                              </View>
+                            </If>
                           </View>
-                        </If>
+                          <Text class="text-[11px] text-muted-foreground line-clamp-1">
+                            {[
+                              props.showPlatformBadge ? platMeta().label : "",
+                              formatDisplaySocialHandle(feed().handle, feed().title),
+                              feed().unreadCount > 0 ? `${feed().unreadCount} 条未读` : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" · ") || "已同步"}
+                          </Text>
+                        </View>
                       </View>
-                      <Text class="text-[11px] text-muted-foreground line-clamp-1">
-                        {[
-                          props.showPlatformBadge ? platMeta().label : "",
-                          formatDisplaySocialHandle(feed().handle, feed().title),
-                          feed().unreadCount > 0 ? `${feed().unreadCount} 条未读` : "",
-                        ]
-                          .filter(Boolean)
-                          .join(" · ") || "已同步"}
-                      </Text>
-                    </View>
-                  </View>
 
-                  {/* Fixed-slot Row Actions (zero hover jitter) */}
-                  <View class="flex-row items-center gap-1" style={{ flexShrink: 0 }}>
-                    <SipButton
-                      size="xs"
-                      variant="ghost"
-                      icon={ChevronDown}
-                      label={groupLabel}
-                      onPress={() => openGroupMenu(feed())}
-                    />
-                    <SipButton
-                      size="xs"
-                      variant="ghost"
-                      icon={isMuted() ? Volume2 : VolumeX}
-                      label={isMuted() ? "取消静默" : "静默"}
-                      disabled={() => busyId() === feed().id}
-                      onPress={() => void handleToggleMute(feed().id)}
-                    />
-                    <If
-                      when={confirmUnsubId() === feed().id}
-                      else={
+                      {/* Fixed-slot Row Actions (zero hover jitter) */}
+                      <View class="flex-row items-center gap-1" style={{ flexShrink: 0 }}>
                         <SipButton
                           size="xs"
                           variant="ghost"
-                          icon={Trash2}
-                          label="退订"
-                          disabled={() => busyId() === feed().id}
-                          onPress={() => confirmUnsubId.set(feed().id)}
+                          icon={ChevronDown}
+                          label={groupLabel}
+                          onPress={() => openGroupMenu(feed())}
                         />
-                      }
-                    >
-                      <SipButton
-                        size="xs"
-                        variant="ghost"
-                        label="取消"
-                        disabled={() => busyId() === feed().id}
-                        onPress={() => confirmUnsubId.set("")}
-                      />
-                      <SipButton
-                        size="xs"
-                        variant="accent"
-                        icon={Trash2}
-                        label="确认退订"
-                        loadingLabel="退订中…"
-                        loading={() => busyId() === feed().id}
-                        onPress={() => void handleUnsubscribe(feed().id)}
-                      />
-                    </If>
-                  </View>
-                </View>
-              );
-            }}
-          </List>
+                        <SipButton
+                          size="xs"
+                          variant="ghost"
+                          icon={isMuted() ? Volume2 : VolumeX}
+                          label={isMuted() ? "取消静默" : "静默"}
+                          disabled={() => busyId() === feed().id}
+                          onPress={() => void handleToggleMute(feed().id)}
+                        />
+                        <If
+                          when={confirmUnsubId() === feed().id}
+                          else={
+                            <SipButton
+                              size="xs"
+                              variant="ghost"
+                              icon={Trash2}
+                              label="退订"
+                              disabled={() => busyId() === feed().id}
+                              onPress={() => confirmUnsubId.set(feed().id)}
+                            />
+                          }
+                        >
+                          <SipButton
+                            size="xs"
+                            variant="ghost"
+                            label="取消"
+                            disabled={() => busyId() === feed().id}
+                            onPress={() => confirmUnsubId.set("")}
+                          />
+                          <SipButton
+                            size="xs"
+                            variant="accent"
+                            icon={Trash2}
+                            label="确认退订"
+                            loadingLabel="退订中…"
+                            loading={() => busyId() === feed().id}
+                            onPress={() => void handleUnsubscribe(feed().id)}
+                          />
+                        </If>
+                      </View>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </Scroll>
         </If>
 
         {/* Footer link to full Subscription Manager */}

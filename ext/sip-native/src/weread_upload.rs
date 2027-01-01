@@ -38,25 +38,6 @@ const MAX_BOOK_BYTES: u64 = 300 * 1024 * 1024;
 const MAX_JSON_RESPONSE: usize = 1024 * 1024;
 const NOTIFY_INTERVAL: Duration = Duration::from_secs(2);
 const NOTIFY_MAX_ATTEMPTS: u32 = 90;
-const UPLOAD_TASK_RETENTION_MS: i64 = 30 * 60 * 1000;
-
-pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-fn is_terminal_stage(stage: &str) -> bool {
-    matches!(
-        stage,
-        "done" | "error" | "cancelled" | "session_expired" | "verification_required"
-    )
-}
 
 pub const IMPORT_FORMATS: &[&str] = &["epub", "pdf", "mobi", "azw3", "txt"];
 
@@ -121,39 +102,6 @@ struct UploadTaskState {
 struct UploadTaskEntry {
     state: UploadTaskState,
     cancel_flag: Arc<AtomicBool>,
-    finished_at_ms: Option<i64>,
-}
-
-fn prune_upload_tasks_in(map: &mut HashMap<String, UploadTaskEntry>, now: i64) {
-    map.retain(|_, entry| {
-        entry
-            .finished_at_ms
-            .is_none_or(|ts| now.saturating_sub(ts) < UPLOAD_TASK_RETENTION_MS)
-    });
-}
-
-struct UploadTaskGuard {
-    task_id: String,
-    cancel_flag: Arc<AtomicBool>,
-}
-
-impl Drop for UploadTaskGuard {
-    fn drop(&mut self) {
-        let now = now_ms();
-        let mut map = UPLOAD_TASKS.lock();
-        if let Some(entry) = map.get_mut(&self.task_id) {
-            if !is_terminal_stage(&entry.state.stage) {
-                if self.cancel_flag.load(Ordering::SeqCst) {
-                    entry.state.stage = "cancelled".to_string();
-                } else {
-                    entry.state.stage = "error".to_string();
-                    entry.state.error = Some("传书任务意外中断，请重试".to_string());
-                }
-                entry.finished_at_ms = Some(now);
-            }
-        }
-        prune_upload_tasks_in(&mut map, now);
-    }
 }
 
 static QR_SESSIONS: Lazy<Mutex<HashMap<String, QrSession>>> =
@@ -604,20 +552,13 @@ pub fn weread_upload_logout(state: &SipState) -> Result<Value> {
 }
 
 fn update_task(task_id: &str, f: impl FnOnce(&mut UploadTaskState)) {
-    let now = now_ms();
-    let mut guard = UPLOAD_TASKS.lock();
-    if let Some(entry) = guard.get_mut(task_id) {
+    if let Some(entry) = UPLOAD_TASKS.lock().get_mut(task_id) {
         f(&mut entry.state);
-        if is_terminal_stage(&entry.state.stage) {
-            entry.finished_at_ms.get_or_insert(now);
-        }
     }
-    prune_upload_tasks_in(&mut guard, now);
 }
 
 pub fn weread_upload_progress(task_id: &str) -> Value {
-    let mut guard = UPLOAD_TASKS.lock();
-    prune_upload_tasks_in(&mut guard, now_ms());
+    let guard = UPLOAD_TASKS.lock();
     match guard.get(task_id) {
         Some(entry) => json!({ "found": true, "task": entry.state }),
         None => json!({ "found": false, "task": Value::Null }),
@@ -626,7 +567,6 @@ pub fn weread_upload_progress(task_id: &str) -> Value {
 
 pub fn weread_upload_cancel(task_id: &str) -> Value {
     let mut guard = UPLOAD_TASKS.lock();
-    prune_upload_tasks_in(&mut guard, now_ms());
     if let Some(entry) = guard.get_mut(task_id) {
         entry.cancel_flag.store(true, Ordering::SeqCst);
         entry.state.cancelled = true;
@@ -726,31 +666,26 @@ pub fn weread_upload_send_book(state: &SipState, book_id: &str) -> Result<Value>
 
     let task_id = next_id("wrup");
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    {
-        let mut guard = UPLOAD_TASKS.lock();
-        prune_upload_tasks_in(&mut guard, now_ms());
-        guard.insert(
-            task_id.clone(),
-            UploadTaskEntry {
-                state: UploadTaskState {
-                    task_id: task_id.clone(),
-                    book_id: book_id.to_string(),
-                    file_name: file_name.clone(),
-                    stage: "prepare".to_string(),
-                    sent: 0,
-                    total: total_bytes,
-                    attempt: 0,
-                    attempts: NOTIFY_MAX_ATTEMPTS,
-                    remote_book_id: None,
-                    already_existed: false,
-                    error: None,
-                    cancelled: false,
-                },
-                cancel_flag: Arc::clone(&cancel_flag),
-                finished_at_ms: None,
+    UPLOAD_TASKS.lock().insert(
+        task_id.clone(),
+        UploadTaskEntry {
+            state: UploadTaskState {
+                task_id: task_id.clone(),
+                book_id: book_id.to_string(),
+                file_name: file_name.clone(),
+                stage: "prepare".to_string(),
+                sent: 0,
+                total: total_bytes,
+                attempt: 0,
+                attempts: NOTIFY_MAX_ATTEMPTS,
+                remote_book_id: None,
+                already_existed: false,
+                error: None,
+                cancelled: false,
             },
-        );
-    }
+            cancel_flag: Arc::clone(&cancel_flag),
+        },
+    );
 
     let tid = task_id.clone();
     let fname = file_name.clone();
@@ -761,10 +696,6 @@ pub fn weread_upload_send_book(state: &SipState, book_id: &str) -> Result<Value>
         .to_string();
 
     state.rt.spawn(async move {
-        let _task_guard = UploadTaskGuard {
-            task_id: tid.clone(),
-            cancel_flag: Arc::clone(&cancel_flag),
-        };
         let client = match build_http_client(30 * 60) {
             Ok(c) => c,
             Err(e) => {
@@ -962,7 +893,7 @@ pub fn weread_upload_send_book(state: &SipState, book_id: &str) -> Result<Value>
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let txt = resp.text().await.unwrap_or_default();
-                let detail = truncate_utf8_bytes(&txt, 160);
+                let detail = if txt.len() > 160 { &txt[..160] } else { &txt };
                 update_task(&tid, |s| {
                     s.stage = "error".to_string();
                     s.error = Some(format!("上传至云存储失败（HTTP {code}）：{detail}"));
@@ -1153,65 +1084,5 @@ mod tests {
         let f = std::fs::File::create(&big_txt).unwrap();
         f.set_len(MAX_TXT_BYTES + 1).unwrap();
         assert!(validate_import_file(&big_txt).is_err());
-    }
-
-    #[test]
-    fn truncate_utf8_bytes_respects_char_boundaries() {
-        let cjk = "你好世界"; // 12 bytes
-        assert_eq!(truncate_utf8_bytes(cjk, 12), "你好世界");
-        assert_eq!(truncate_utf8_bytes(cjk, 7), "你好");
-        assert_eq!(truncate_utf8_bytes(cjk, 2), "");
-        let emoji = "a🎉b"; // 1 + 4 + 1 = 6 bytes
-        assert_eq!(truncate_utf8_bytes(emoji, 3), "a");
-        assert_eq!(truncate_utf8_bytes(emoji, 5), "a🎉");
-        // Verify 160-byte slice never panics on CJK
-        let long_cjk = "书".repeat(80); // 240 bytes
-        let cut = truncate_utf8_bytes(&long_cjk, 160);
-        assert!(cut.len() <= 160);
-        assert_eq!(cut.len(), 159);
-    }
-
-    #[test]
-    fn upload_task_guard_and_pruner_enforce_terminal_state_and_ttl() {
-        let tid = format!("wrup-guard-test-{}", now_ms());
-        let flag = Arc::new(AtomicBool::new(false));
-        UPLOAD_TASKS.lock().insert(
-            tid.clone(),
-            UploadTaskEntry {
-                state: UploadTaskState {
-                    task_id: tid.clone(),
-                    book_id: "b1".into(),
-                    file_name: "b1.epub".into(),
-                    stage: "upload".into(),
-                    sent: 10,
-                    total: 100,
-                    attempt: 0,
-                    attempts: 1,
-                    remote_book_id: None,
-                    already_existed: false,
-                    error: None,
-                    cancelled: false,
-                },
-                cancel_flag: Arc::clone(&flag),
-                finished_at_ms: None,
-            },
-        );
-        // Dropping guard while stage is still "upload" forces terminal "error"
-        drop(UploadTaskGuard {
-            task_id: tid.clone(),
-            cancel_flag: flag,
-        });
-        {
-            let guard = UPLOAD_TASKS.lock();
-            let entry = guard.get(&tid).expect("task should remain right after drop");
-            assert_eq!(entry.state.stage, "error");
-            assert!(entry.finished_at_ms.is_some());
-        }
-        // Pruning 31 minutes later removes the completed record
-        {
-            let mut guard = UPLOAD_TASKS.lock();
-            prune_upload_tasks_in(&mut guard, now_ms() + UPLOAD_TASK_RETENTION_MS + 60_000);
-            assert!(!guard.contains_key(&tid));
-        }
     }
 }

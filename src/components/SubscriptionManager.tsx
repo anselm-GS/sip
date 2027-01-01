@@ -8,11 +8,8 @@ import { cleanup, Clipboard, computed, effect, List, openUrl, signal, Text, View
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import {
-  batchDeleteMediaShows,
   batchMarkSourcesRead,
-  batchMoveObsidianSources,
   batchMuteSocialFeeds,
-  batchUpdateMediaShows,
   batchUpdatePersonalFeeds,
   batchUpdateQiaomuSources,
   createFeedFolder,
@@ -39,7 +36,6 @@ import {
 import type { PersonalFeed } from "../types";
 import {
   flattenFoldersHierarchical,
-  formatFolderPathLabel,
   getFolderParent,
   parseSlashFolderInput,
 } from "../utils/folderTree";
@@ -143,44 +139,19 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
       mutedIds: sipSettings().mutedSocialFeedIds ?? [],
     })
   );
-  const unsubRows = computed(() =>
-    kindTab() === "unsubscribed" ? buildUnsubscribedRows(unsubscribedQiaomuSources()) : []
-  );
+  const unsubRows = computed(() => buildUnsubscribedRows(unsubscribedQiaomuSources()));
 
   const tabCounts = computed(() => {
     const list = subscribedRows();
-    let social = 0;
-    let rss = 0;
-    let qiaomu = 0;
-    let show = 0;
-    let obsidian = 0;
-    for (const r of list) {
-      if (r.kind === "social") social++;
-      else if (r.kind === "rss") rss++;
-      else if (r.kind === "qiaomu") qiaomu++;
-      else if (r.kind === "show") show++;
-      else if (r.kind === "obsidian") obsidian++;
-    }
     return {
       all: list.length,
-      social,
-      rss,
-      qiaomu,
-      show,
-      obsidian,
-      unsubscribed: unsubscribedQiaomuSources().length,
+      social: list.filter((r) => r.kind === "social").length,
+      rss: list.filter((r) => r.kind === "rss").length,
+      qiaomu: list.filter((r) => r.kind === "qiaomu").length,
+      show: list.filter((r) => r.kind === "show").length,
+      obsidian: list.filter((r) => r.kind === "obsidian").length,
+      unsubscribed: unsubRows().length,
     };
-  });
-
-  const folderDisplayLabels = computed(() => {
-    const parents = folderParents();
-    const map = new Map<string, string>();
-    for (const name of feedFolders()) {
-      const display = formatFolderPathLabel(name, parents);
-      const chars = Array.from(display);
-      map.set(name, chars.length > 10 ? chars.slice(0, 9).join("") + "…" : display);
-    }
-    return map;
   });
 
   const socialPlatformChips = computed(() =>
@@ -207,11 +178,7 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
 
   const filtered = computed(() => searchRows()(search()));
   const selectedSet = computed(() => new Set(selectedKeys()));
-  const selectedRows = computed(() => {
-    if (selectedKeys().length === 0) return [];
-    const sel = selectedSet();
-    return filtered().filter((r) => sel.has(r.key));
-  });
+  const selectedRows = computed(() => filtered().filter((r) => selectedSet().has(r.key)));
   const visibleSelectedCount = computed(() => selectedRows().length);
   const allVisibleSelected = computed(
     () => filtered().length > 0 && visibleSelectedCount() === filtered().length
@@ -318,14 +285,14 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
       }
       const qm = chosen.filter((r) => r.kind === "qiaomu");
       const feeds = chosen.filter((r) => r.kind === "rss" || r.kind === "social");
-      const shows = chosen.filter((r) => r.kind === "show");
-      const obs = chosen.filter((r) => r.kind === "obsidian");
       const errors: UnifiedSubRow[] = [];
       const opts = { group: cleanGroup, silent: true };
-      if (qm.length && !(await batchUpdateQiaomuSources(qm.map((r) => r.id), opts))) errors.push(...qm);
-      if (feeds.length && !(await batchUpdatePersonalFeeds(feeds.map((r) => r.id), opts))) errors.push(...feeds);
-      if (shows.length && !(await batchUpdateMediaShows(shows.map((r) => r.id), opts))) errors.push(...shows);
-      if (obs.length && !(await batchMoveObsidianSources(obs.map((r) => r.id), cleanGroup))) errors.push(...obs);
+      if (qm.length && !await batchUpdateQiaomuSources(qm.map((r) => r.id), opts)) errors.push(...qm);
+      if (feeds.length && !await batchUpdatePersonalFeeds(feeds.map((r) => r.id), opts)) errors.push(...feeds);
+      for (const r of chosen) {
+        if (r.kind === "show" && !await updateMediaShowMeta(r.id, opts)) errors.push(r);
+        if (r.kind === "obsidian" && !await moveObsidianSourceToFolder(r.id, cleanGroup)) errors.push(r);
+      }
       finishBatch(chosen, errors, cleanGroup ? `已移至「${cleanGroup}」` : `已移出分组 (${chosen.length})`);
     } finally {
       action.set(null);
@@ -354,17 +321,17 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
 
     const qm = unsub.filter((r) => r.kind === "qiaomu");
     const feeds = unsub.filter((r) => r.kind === "rss" || r.kind === "social");
-    const shows = unsub.filter((r) => r.kind === "show");
     const errors: UnifiedSubRow[] = [];
     action.set("unsubscribe");
     try {
       const qmIds = qm.map((r) => r.id);
       const qmOk = qm.length > 0 && await batchUpdateQiaomuSources(qmIds, { subscribed: false, silent: qm.length !== unsub.length });
       const feedsOk = feeds.length > 0 && await batchUpdatePersonalFeeds(feeds.map((r) => r.id), { delete: true, silent: true });
-      const showsOk = shows.length > 0 && await batchDeleteMediaShows(shows.map((r) => r.id));
-      if (qm.length > 0 && !qmOk) errors.push(...qm);
-      if (feeds.length > 0 && !feedsOk) errors.push(...feeds);
-      if (shows.length > 0 && !showsOk) errors.push(...shows);
+      if (!qmOk) errors.push(...qm);
+      if (!feedsOk) errors.push(...feeds);
+      for (const r of unsub) {
+        if (r.kind === "show" && !await deleteMediaShowById(r.id)) errors.push(r);
+      }
       const count = unsub.length - errors.length;
       const qiaomuIds = qmOk ? qmIds : [];
       const personalFeeds = feedsOk ? feeds.map((r) => r.rawPersonal).filter((f): f is PersonalFeed => Boolean(f)) : [];
@@ -745,10 +712,6 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
           {(item) => (
             <SubscriptionRow
               row={item}
-              groupLabel={() => {
-                const g = item().group;
-                return g ? (folderDisplayLabels().get(g) ?? g) : "未分组";
-              }}
               isChecked={() => selectedSet().has(item().key)}
               isEditing={() => editing() === item().key}
               isRemoving={() => removing() === item().key}

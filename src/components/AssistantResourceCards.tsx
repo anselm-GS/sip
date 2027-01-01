@@ -32,36 +32,10 @@ interface EnrichedRefMeta {
   aspect?: string;
 }
 
-const MAX_ENRICHED_CACHE = 500;
-const MAX_BROKEN_COVERS = 500;
 const enrichedCache = new Map<string, EnrichedRefMeta>();
 const enrichInFlight = new Set<string>();
 const enrichTick = signal(0);
 const brokenCovers = signal<Record<string, boolean>>({});
-
-function setEnrichedCache(url: string, meta: EnrichedRefMeta) {
-  if (enrichedCache.has(url)) enrichedCache.delete(url);
-  while (enrichedCache.size >= MAX_ENRICHED_CACHE) {
-    const oldest = enrichedCache.keys().next().value;
-    if (oldest !== undefined) enrichedCache.delete(oldest);
-    else break;
-  }
-  enrichedCache.set(url, meta);
-}
-
-function markBrokenCover(src: string) {
-  const prev = brokenCovers();
-  if (prev[src]) return;
-  const next: Record<string, boolean> = { ...prev, [src]: true };
-  const keys = Object.keys(next);
-  if (keys.length > MAX_BROKEN_COVERS) {
-    const dropCount = keys.length - MAX_BROKEN_COVERS;
-    for (let i = 0; i < dropCount; i++) {
-      delete next[keys[i]];
-    }
-  }
-  brokenCovers.set(next);
-}
 
 const DEFAULT_VISIBLE_COUNT = 4;
 
@@ -155,13 +129,13 @@ function scheduleEnrich(items: AssistantResourceRef[]) {
     .then((resp) => {
       const map = resp?.items ?? {};
       for (const u of pending) {
-        setEnrichedCache(u, map[u] ?? {});
+        enrichedCache.set(u, map[u] ?? {});
       }
       enrichTick.update((n) => n + 1);
     })
     .catch(() => {
       for (const u of pending) {
-        setEnrichedCache(u, {});
+        enrichedCache.set(u, {});
       }
     })
     .finally(() => {
@@ -254,7 +228,7 @@ function ResourceCardItem(props: {
               src={coverSrc()}
               onError={() => {
                 const src = item().cover?.trim();
-                if (src) markBrokenCover(src);
+                if (src) brokenCovers.set({ ...brokenCovers(), [src]: true });
               }}
               style={{
                 width: dims().width,

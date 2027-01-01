@@ -245,59 +245,17 @@ struct CardFontState {
     loaded_paths: std::collections::HashSet<std::path::PathBuf>,
 }
 
-fn materialize_wenkai_font(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let raw = crate::font_assets::wenkai_ttf_bytes();
-    if raw.is_empty() {
-        return None;
-    }
-    let dir = crate::font_assets::builtin_dir(data_dir);
-    let dest = dir.join("wenkai.ttf");
-    if dest.is_file() && dest.metadata().is_ok_and(|m| m.len() == raw.len() as u64) {
-        return Some(dest);
-    }
-    std::fs::create_dir_all(&dir).ok()?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir).ok()?;
-    std::io::Write::write_all(&mut tmp, raw).ok()?;
-    std::io::Write::flush(&mut tmp).ok()?;
-    tmp.persist(&dest).ok()?;
-    Some(dest)
-}
-
-fn load_font_mmap_or_heap(db: &mut cosmic_text::fontdb::Database, path: &std::path::Path) -> bool {
-    if db.load_font_file(path).is_ok() {
-        return true;
-    }
-    if let Ok(bytes) = std::fs::read(path) {
-        db.load_font_data(bytes);
-        return true;
-    }
-    false
-}
-
 static CARD_FONTS: Lazy<Mutex<CardFontState>> = Lazy::new(|| {
-    // Load bundled LXGW WenKai + any already-cached optional built-in fonts via mmap to save heap
+    // Load bundled LXGW WenKai + any already-cached optional built-in fonts from disk
     let mut db = cosmic_text::fontdb::Database::new();
-    let mut loaded_paths = std::collections::HashSet::new();
-    let data_dir = crate::state::sip_data_dir().ok();
-    let wenkai_mapped = data_dir
-        .as_deref()
-        .and_then(materialize_wenkai_font)
-        .is_some_and(|p| {
-            if db.load_font_file(&p).is_ok() {
-                loaded_paths.insert(p);
-                true
-            } else {
-                false
-            }
-        });
-    if !wenkai_mapped {
-        db.load_font_data(crate::font_assets::wenkai_ttf_bytes().to_vec());
-    }
+    db.load_font_data(crate::font_assets::wenkai_ttf_bytes().to_vec());
     db.set_sans_serif_family(FAM_WENKAI);
     db.set_serif_family(FAM_WENKAI);
-    if let Some(dir) = data_dir {
+    let mut loaded_paths = std::collections::HashSet::new();
+    if let Ok(dir) = crate::state::sip_data_dir() {
         for path in crate::font_assets::cached_sfnt_paths(&dir) {
-            if load_font_mmap_or_heap(&mut db, &path) {
+            if let Ok(bytes) = std::fs::read(&path) {
+                db.load_font_data(bytes);
                 loaded_paths.insert(path);
             }
         }
@@ -323,7 +281,8 @@ pub fn load_cached_font_into_system(path: &std::path::Path) {
     if guard.loaded_paths.contains(path) {
         return;
     }
-    if load_font_mmap_or_heap(guard.fonts.db_mut(), path) {
+    if let Ok(bytes) = std::fs::read(path) {
+        guard.fonts.db_mut().load_font_data(bytes);
         guard.loaded_paths.insert(path.to_path_buf());
     }
 }

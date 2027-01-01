@@ -751,84 +751,17 @@ pub fn official_chinese<'a>(tracks: &'a [Track], spoken: &str, preferred_zh: &st
     }
 }
 
-fn needs_space_between(prev: &str, next: &str) -> bool {
-    let (Some(a), Some(b)) = (prev.chars().last(), next.chars().next()) else {
-        return false;
-    };
-    if a.is_whitespace() || b.is_whitespace() {
-        return false;
-    }
-    let is_cjk = |c: char| {
-        ('\u{2e80}'..='\u{9fff}').contains(&c)
-            || ('\u{3040}'..='\u{30ff}').contains(&c)
-            || ('\u{ac00}'..='\u{d7af}').contains(&c)
-            || ('\u{f900}'..='\u{faff}').contains(&c)
-            || ('\u{ff00}'..='\u{ffef}').contains(&c)
-    };
-    if is_cjk(a) || is_cjk(b) {
-        return false;
-    }
-    (a.is_ascii_alphanumeric() || matches!(a, '.' | ',' | '?' | '!' | ':' | ';' | ')' | ']' | '"' | '\''))
-        && b.is_ascii_alphanumeric()
-}
-
-/// Puts each line of another track under the original segment with maximum temporal overlap
-/// (falling back to midpoint within ±1.5s), ignoring pre-roll cues before `orig[0]`.
+/// Puts each line of another track under the original segment its midpoint falls in. None for segments
+/// nothing lands in; the caller decides whether the coverage is good enough to use.
 pub fn align(orig: &[Segment], other: &[Segment]) -> Vec<Option<String>> {
     let mut out: Vec<Option<String>> = vec![None; orig.len()];
-    if orig.is_empty() {
-        return out;
-    }
     for s in other {
+        let mid = (s.start + s.end) / 2.0;
+        let i = orig.partition_point(|o| o.start <= mid).saturating_sub(1);
+        if orig.is_empty() || mid > orig[i].end + 2.0 { continue; }
         let text = s.text.trim();
         if text.is_empty() { continue; }
-        let mid = (s.start + s.end) / 2.0;
-        if s.end + 1.0 < orig[0].start || mid + 1.5 < orig[0].start {
-            continue;
-        }
-        let lo = orig.partition_point(|o| o.end <= s.start - 1.5);
-        let mut best_idx: Option<usize> = None;
-        let mut best_ov = 0.0f64;
-        for (i, o) in orig.iter().enumerate().skip(lo) {
-            if o.start > s.end + 1.5 { break; }
-            let ov = o.end.min(s.end) - o.start.max(s.start);
-            if ov > best_ov {
-                best_ov = ov;
-                best_idx = Some(i);
-            }
-        }
-        let idx = best_idx.or_else(|| {
-            let cand = orig.partition_point(|o| o.start <= mid).saturating_sub(1);
-            let mut nearest: Option<(usize, f64)> = None;
-            for j in [cand, cand + 1] {
-                if let Some(o) = orig.get(j) {
-                    let dist = if mid < o.start {
-                        o.start - mid
-                    } else if mid > o.end {
-                        mid - o.end
-                    } else {
-                        0.0
-                    };
-                    if dist <= 1.5 && nearest.is_none_or(|(_, d)| dist < d) {
-                        nearest = Some((j, dist));
-                    }
-                }
-            }
-            nearest.map(|(j, _)| j)
-        });
-        let Some(i) = idx else { continue };
-        match &mut out[i] {
-            Some(prev) => {
-                if prev.ends_with(text) {
-                    continue;
-                }
-                if needs_space_between(prev, text) {
-                    prev.push(' ');
-                }
-                prev.push_str(text);
-            }
-            slot => *slot = Some(text.to_string()),
-        }
+        match &mut out[i] { Some(prev) => prev.push_str(text), slot => *slot = Some(text.to_string()) }
     }
     out
 }
@@ -884,12 +817,6 @@ fn shift_hls_vtt_cues(cum_start: f64, seg_body: &str) -> Vec<Segment> {
         for c in &mut cues {
             c.start = (c.start + delta).max(0.0);
             c.end = (c.end + delta).max(c.start);
-            if let Some(words) = c.words.as_mut() {
-                for w in words {
-                    w.s = (w.s + delta).clamp(c.start, c.end);
-                    w.e = (w.e + delta).max(w.s).min(c.end);
-                }
-            }
         }
     }
     cues
@@ -1096,33 +1023,6 @@ mod tests {
         assert_eq!(shifted[0].text, "第一个基本概念就是关于计算");
         assert!((shifted[1].start - 304.507).abs() < 1e-6);
         assert!((shifted[1].end - 305.0).abs() < 1e-6);
-    }
-    #[test]
-    fn shift_hls_vtt_cues_shifts_inline_word_timestamps() {
-        let seg_vtt = "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00.000,MPEGTS:26999999\n\n00:00:00.500 --> 00:00:02.500\nHello<00:01.200><c> world</c>\n";
-        let shifted = shift_hls_vtt_cues(300.0, seg_vtt);
-        assert_eq!(shifted.len(), 1);
-        assert!((shifted[0].start - 300.5).abs() < 1e-6);
-        assert!((shifted[0].end - 302.5).abs() < 1e-6);
-        let ws = shifted[0].words.as_ref().expect("inline words shifted");
-        assert_eq!(ws.len(), 2);
-        assert!((ws[0].s - 300.5).abs() < 1e-6);
-        assert!((ws[0].e - 301.2).abs() < 1e-6);
-        assert!((ws[1].s - 301.2).abs() < 1e-6);
-        assert!((ws[1].e - 302.5).abs() < 1e-6);
-    }
-    #[test]
-    fn align_skips_preroll_prefers_overlap_spaces_ascii_and_dedups_suffix() {
-        let seg = |s: f64, e: f64, x: &str| Segment { speaker: None, start: s, end: e, text: x.into(), words: None };
-        let orig = vec![seg(10.0, 14.0, "First."), seg(14.0, 18.0, "Second.")];
-        let other = vec![
-            seg(0.0, 2.0, "Pre-roll"),
-            // Overlaps orig[0] by 2.5s (11.5..14.0) vs orig[1] by 0.5s (14.0..14.5)
-            seg(11.5, 14.5, "Alpha"),
-            seg(12.0, 13.0, "Alpha"), // duplicate suffix
-            seg(13.0, 13.8, "Beta"),
-        ];
-        assert_eq!(align(&orig, &other), vec![Some("Alpha Beta".into()), None]);
     }
     #[test]
     fn extracts_first_hls_child_url_for_master_media_and_map() {

@@ -86,27 +86,6 @@ fn guess_image_mime(url: &str, content_type: Option<&str>) -> String {
     }
 }
 
-async fn read_bytes_limited(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
-    if max_bytes == 0 {
-        return None;
-    }
-    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(
-        resp.content_length()
-            .map(|l| (l as usize).min(64 * 1024))
-            .unwrap_or(0),
-    );
-    while let Some(chunk) = resp.chunk().await.ok()? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return None;
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    (!buf.is_empty()).then_some(buf)
-}
-
 /// Builds a self-contained single-file HTML snapshot with inlined base64 images so articles survive link rot.
 pub async fn archive_article_offline(state: &SipState, article_id: &str) -> Result<Value> {
     let art = state
@@ -152,14 +131,17 @@ pub async fn archive_article_offline(state: &SipState, article_id: &str) -> Resu
                     .get(reqwest::header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
-                let remaining = MAX_TOTAL_IMG_BYTES.saturating_sub(total_bytes);
-                let limit = MAX_SINGLE_IMG_BYTES.min(remaining);
-                if let Some(bytes) = read_bytes_limited(resp, limit).await {
-                    let mime = guess_image_mime(&abs_url, ct.as_deref());
-                    let data_uri = format!("data:{mime};base64,{}", B64.encode(&bytes));
-                    total_bytes += bytes.len();
-                    inlined_images += 1;
-                    replacements.push((raw_src.to_string(), data_uri));
+                if let Ok(bytes) = resp.bytes().await {
+                    if !bytes.is_empty()
+                        && bytes.len() <= MAX_SINGLE_IMG_BYTES
+                        && total_bytes + bytes.len() <= MAX_TOTAL_IMG_BYTES
+                    {
+                        let mime = guess_image_mime(&abs_url, ct.as_deref());
+                        let data_uri = format!("data:{mime};base64,{}", B64.encode(&bytes));
+                        total_bytes += bytes.len();
+                        inlined_images += 1;
+                        replacements.push((raw_src.to_string(), data_uri));
+                    }
                 }
             }
         }

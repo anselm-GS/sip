@@ -22,9 +22,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use subcast_core::{ai, db, ops, shared};
 use tiny_skia::{FillRule, Pixmap, Transform, PremultipliedColorU8};
 
@@ -46,179 +46,9 @@ pub struct XhsSlide {
     pub image_url: String,
 }
 
-const STAGE_CACHE_MAX_ENTRIES: usize = 4;
-const PHOTO_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-const PHOTO_CACHE_MAX_ENTRIES: usize = 16;
-const PHOTO_NEGATIVE_MAX_ENTRIES: usize = 64;
-const PHOTO_NEGATIVE_TTL: Duration = Duration::from_secs(120);
-const MAX_PHOTO_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
-
-type StageKey = (&'static str, &'static str);
-
-struct StageLruCache {
-    map: HashMap<StageKey, Pixmap>,
-    order: VecDeque<StageKey>,
-}
-
-impl StageLruCache {
-    fn new() -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    fn get(&mut self, key: StageKey) -> Option<Pixmap> {
-        let pm = self.map.get(&key)?.clone();
-        self.order.retain(|k| *k != key);
-        self.order.push_back(key);
-        Some(pm)
-    }
-
-    fn insert(&mut self, key: StageKey, pm: Pixmap) {
-        if self.map.contains_key(&key) {
-            self.order.retain(|k| *k != key);
-        }
-        self.map.insert(key, pm);
-        self.order.push_back(key);
-        while self.order.len() > STAGE_CACHE_MAX_ENTRIES {
-            if let Some(oldest) = self.order.pop_front() {
-                self.map.remove(&oldest);
-            }
-        }
-    }
-}
-
-struct PhotoCacheEntry {
-    pixmap: Option<Arc<Pixmap>>,
-    bytes: usize,
-    inserted_at: Instant,
-}
-
-struct PhotoCache {
-    map: HashMap<String, PhotoCacheEntry>,
-    pos_order: VecDeque<String>,
-    neg_order: VecDeque<String>,
-    pos_bytes: usize,
-}
-
-impl PhotoCache {
-    fn new() -> Self {
-        Self {
-            map: HashMap::new(),
-            pos_order: VecDeque::new(),
-            neg_order: VecDeque::new(),
-            pos_bytes: 0,
-        }
-    }
-
-    fn prune_expired_negative(&mut self, now: Instant) {
-        while let Some(front) = self.neg_order.front() {
-            let expired = self
-                .map
-                .get(front)
-                .is_none_or(|e| e.pixmap.is_none() && now.duration_since(e.inserted_at) >= PHOTO_NEGATIVE_TTL);
-            if expired {
-                if let Some(k) = self.neg_order.pop_front() {
-                    if self.map.get(&k).is_some_and(|e| e.pixmap.is_none()) {
-                        self.map.remove(&k);
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn remove_key(&mut self, key: &str) {
-        if let Some(old) = self.map.remove(key) {
-            if old.pixmap.is_some() {
-                self.pos_bytes = self.pos_bytes.saturating_sub(old.bytes);
-                self.pos_order.retain(|k| k != key);
-            } else {
-                self.neg_order.retain(|k| k != key);
-            }
-        }
-    }
-
-    fn contains_fresh(&mut self, key: &str, now: Instant) -> bool {
-        let Some(entry) = self.map.get(key) else {
-            return false;
-        };
-        if entry.pixmap.is_none() {
-            if now.duration_since(entry.inserted_at) >= PHOTO_NEGATIVE_TTL {
-                self.remove_key(key);
-                return false;
-            }
-            return true;
-        }
-        true
-    }
-
-    fn get_pixmap(&mut self, key: &str) -> Option<Arc<Pixmap>> {
-        let pm = self.map.get(key)?.pixmap.as_ref()?.clone();
-        self.pos_order.retain(|k| k != key);
-        self.pos_order.push_back(key.to_string());
-        Some(pm)
-    }
-
-    fn insert(&mut self, key: String, pixmap: Option<Arc<Pixmap>>, now: Instant) {
-        self.prune_expired_negative(now);
-        self.remove_key(&key);
-        match pixmap {
-            Some(pm) => {
-                let bytes = pm.data().len();
-                if bytes > PHOTO_CACHE_MAX_BYTES {
-                    return;
-                }
-                self.map.insert(
-                    key.clone(),
-                    PhotoCacheEntry {
-                        pixmap: Some(pm),
-                        bytes,
-                        inserted_at: now,
-                    },
-                );
-                self.pos_order.push_back(key);
-                self.pos_bytes = self.pos_bytes.saturating_add(bytes);
-                while self.pos_order.len() > PHOTO_CACHE_MAX_ENTRIES
-                    || self.pos_bytes > PHOTO_CACHE_MAX_BYTES
-                {
-                    if let Some(oldest) = self.pos_order.pop_front() {
-                        if let Some(removed) = self.map.remove(&oldest) {
-                            self.pos_bytes = self.pos_bytes.saturating_sub(removed.bytes);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-            None => {
-                self.map.insert(
-                    key.clone(),
-                    PhotoCacheEntry {
-                        pixmap: None,
-                        bytes: 0,
-                        inserted_at: now,
-                    },
-                );
-                self.neg_order.push_back(key);
-                while self.neg_order.len() > PHOTO_NEGATIVE_MAX_ENTRIES {
-                    if let Some(oldest) = self.neg_order.pop_front() {
-                        if self.map.get(&oldest).is_some_and(|e| e.pixmap.is_none()) {
-                            self.map.remove(&oldest);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
 // Cached pre-painted stage + card frame per (theme_id, aspect_ratio) (eliminates 95% of tiny_skia radial gradient work!)
-static STAGE_CACHE: Lazy<Mutex<StageLruCache>> = Lazy::new(|| Mutex::new(StageLruCache::new()));
+static STAGE_CACHE: Lazy<Mutex<HashMap<(&'static str, &'static str), Pixmap>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
 pub(crate) fn card_dimensions(ratio: &str) -> (&'static str, u32, u32) {
     match ratio.trim() {
@@ -290,8 +120,9 @@ fn resolve_footer_brand(show_title: &str, brand_mode: &str, brand_text: &str) ->
     }
 }
 
-// Decoded article photos cached in memory with byte-budgeted LRU and negative TTL
-static PHOTO_CACHE: Lazy<Mutex<PhotoCache>> = Lazy::new(|| Mutex::new(PhotoCache::new()));
+// Decoded article photos cached in memory for instant theme/font switching
+static PHOTO_CACHE: Lazy<Mutex<HashMap<String, Option<Arc<Pixmap>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn build_photo_client() -> reqwest::Client {
     let builder = reqwest::Client::builder()
@@ -1141,12 +972,11 @@ pub async fn generate_book_xhs_slides(state: &SipState, payload: &Value) -> Resu
 async fn prefetch_slide_images(slides: &[XhsSlide]) {
     let mut urls: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    let now = Instant::now();
     {
-        let mut cache = PHOTO_CACHE.lock();
+        let cache = PHOTO_CACHE.lock();
         for s in slides {
             let u = s.image_url.trim();
-            if !u.is_empty() && !cache.contains_fresh(u, now) && seen.insert(u.to_string()) {
+            if !u.is_empty() && !cache.contains_key(u) && seen.insert(u.to_string()) {
                 urls.push(u.to_string());
             }
         }
@@ -1159,7 +989,7 @@ async fn prefetch_slide_images(slides: &[XhsSlide]) {
     for url in urls.into_iter().take(10) {
         handles.push(tokio::spawn(async move {
             let decoded = fetch_and_decode_photo(&url).await;
-            PHOTO_CACHE.lock().insert(url, decoded, Instant::now());
+            PHOTO_CACHE.lock().insert(url, decoded);
         }));
     }
     for h in handles {
@@ -1176,28 +1006,12 @@ async fn fetch_and_decode_photo(url: &str) -> Option<Arc<Pixmap>> {
         let origin = referer.trim_end_matches('/');
         req = req.header("Referer", referer).header("Origin", origin);
     }
-    let mut resp = req.send().await.ok()?;
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    if resp
-        .content_length()
-        .is_some_and(|len| len > MAX_PHOTO_DOWNLOAD_BYTES as u64)
-    {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(
-        resp.content_length()
-            .map(|l| (l as usize).min(256 * 1024))
-            .unwrap_or(0),
-    );
-    while let Some(chunk) = resp.chunk().await.ok()? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_PHOTO_DOWNLOAD_BYTES {
-            return None;
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    if bytes.is_empty() {
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
         return None;
     }
     let img = image::load_from_memory(&bytes).ok()?;
@@ -1400,8 +1214,8 @@ fn draw_rounded_photo(
 
 fn stage_pixmap_for(theme: &JokaTheme, aspect_ratio: &str) -> Result<Pixmap> {
     let (ratio_key, card_w, card_h) = card_dimensions(aspect_ratio);
-    if let Some(cached) = STAGE_CACHE.lock().get((theme.id, ratio_key)) {
-        return Ok(cached);
+    if let Some(cached) = STAGE_CACHE.lock().get(&(theme.id, ratio_key)) {
+        return Ok(cached.clone());
     }
     let mut pm = Pixmap::new(card_w, card_h).ok_or_else(|| anyhow!("创建画布失败"))?;
     paint_stage_backdrop(&mut pm, theme);
@@ -1519,7 +1333,10 @@ fn render_single_slide_pixmap(
     let card_h_f = card_h as f32;
 
     let photo: Option<Arc<Pixmap>> = if !slide.image_url.trim().is_empty() {
-        PHOTO_CACHE.lock().get_pixmap(slide.image_url.trim())
+        PHOTO_CACHE
+            .lock()
+            .get(slide.image_url.trim())
+            .and_then(|o| o.clone())
     } else {
         None
     };
@@ -2344,43 +2161,5 @@ mod tests {
         let mut s = db.get_sip_settings();
         s.card_target_count = prev_count;
         let _ = db.save_sip_settings(&s);
-    }
-
-    #[test]
-    fn photo_cache_enforces_entry_cap_and_negative_ttl() {
-        let mut cache = PhotoCache::new();
-        let t0 = Instant::now();
-        let make_pm = || Arc::new(Pixmap::new(10, 10).unwrap());
-
-        for i in 0..(PHOTO_CACHE_MAX_ENTRIES + 4) {
-            cache.insert(format!("https://img/{i}.png"), Some(make_pm()), t0);
-        }
-        assert_eq!(cache.pos_order.len(), PHOTO_CACHE_MAX_ENTRIES);
-        assert!(cache.get_pixmap("https://img/0.png").is_none());
-        assert!(cache.get_pixmap("https://img/4.png").is_some());
-
-        // Negative entries expire after PHOTO_NEGATIVE_TTL
-        cache.insert("https://img/bad.png".into(), None, t0);
-        assert!(cache.contains_fresh("https://img/bad.png", t0 + Duration::from_secs(60)));
-        assert!(!cache.contains_fresh(
-            "https://img/bad.png",
-            t0 + PHOTO_NEGATIVE_TTL + Duration::from_secs(1)
-        ));
-    }
-
-    #[test]
-    fn stage_cache_evicts_lru_past_four_entries() {
-        let mut cache = StageLruCache::new();
-        let pm = || Pixmap::new(2, 2).unwrap();
-        for id in ["a", "b", "c", "d"] {
-            cache.insert((id, "3:4"), pm());
-        }
-        // Touch "a" so "b" becomes least recently used
-        assert!(cache.get(("a", "3:4")).is_some());
-        cache.insert(("e", "3:4"), pm());
-        assert_eq!(cache.map.len(), STAGE_CACHE_MAX_ENTRIES);
-        assert!(cache.map.contains_key(&("a", "3:4")));
-        assert!(!cache.map.contains_key(&("b", "3:4")));
-        assert!(cache.map.contains_key(&("e", "3:4")));
     }
 }
