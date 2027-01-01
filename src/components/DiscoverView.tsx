@@ -2139,6 +2139,7 @@ export function DiscoverView(props: { register:(finder:DiscoverFinder|null)=>voi
                   <DiscoverEditorialHero
                     onOpenTab={(tab) => {
                       if (tab === "media") videoHubPreferredPlatform.set(null);
+                      if (tab === "books") discoverBookTab.set("gutenberg");
                       activeTab.set(tab);
                     }}
                     onOpenTed={() => {
