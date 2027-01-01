@@ -42,6 +42,7 @@ export function WechatCatalogPanel(props: {
   const articleResults = signal<WechatSearchArticle[]>([]);
   const articleSearchedFor = signal("");
   const busySubKey = signal<string | null>(null);
+  const subscribedKeyMap = signal<Record<string, { feedId: string; title: string }>>({});
 
   const trimmed = computed(() => localQuery().trim());
 
@@ -101,6 +102,10 @@ export function WechatCatalogPanel(props: {
         group: "微信公众号",
       });
       personalFeeds.set(res.personalFeeds);
+      subscribedKeyMap.update((m) => ({
+        ...m,
+        [opts.key]: { feedId: res.feed.id, title: res.feed.title },
+      }));
       notify(`已订阅公众号：${res.feed.title}（拉取 ${res.count} 篇）`);
     } catch (e) {
       const msg = (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/i, "");
@@ -344,8 +349,9 @@ export function WechatCatalogPanel(props: {
           <View class="flex-col gap-2">
             <Each of={remoteResults()} key={(a) => accountKey(a)}>
               {(acc) => {
-                const subbed = () => isAccountSubscribed(acc());
                 const key = () => `acct:${accountKey(acc())}`;
+                const subbed = () =>
+                  isAccountSubscribed(acc()) || Boolean(subscribedKeyMap()[key()]);
                 return (
                   <View class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5">
                     <View class="flex-row items-center gap-3 flex-1 min-w-0">
@@ -423,11 +429,18 @@ export function WechatCatalogPanel(props: {
                         label="已订阅"
                         onPress={() => {
                           const found = findSubscribedFeed(acc());
+                          const fallback = subscribedKeyMap()[key()];
                           if (found) {
                             void selectChannel({
                               mode: "personal",
                               feedId: found.id,
                               label: found.title,
+                            });
+                          } else if (fallback) {
+                            void selectChannel({
+                              mode: "personal",
+                              feedId: fallback.feedId,
+                              label: fallback.title,
                             });
                           }
                         }}

@@ -101,6 +101,19 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
   const wechatSearching = signal(false);
   const wechatResults = signal<WechatSearchAccount[]>([]);
   const wechatSubBusy = signal<string | null>(null);
+  const wechatSubscribedMap = signal<Record<string, { url: string; title: string }>>({});
+
+  function findSubscribedWechatFeed(a: WechatSearchAccount) {
+    const targetUrl = a.biz ? `wechat-mp://${a.biz}`.toLowerCase() : "";
+    const targetGhid = a.ghid ? a.ghid.trim().toLowerCase() : "";
+    const normName = a.name.trim().toLowerCase();
+    return personalFeeds().find(
+      (f) =>
+        (targetUrl !== "" && f.url.toLowerCase() === targetUrl) ||
+        (targetGhid !== "" && f.platform === "wechat" && (f.handle ?? "").trim().toLowerCase() === targetGhid) ||
+        (f.platform === "wechat" && f.title.trim().toLowerCase() === normName),
+    );
+  }
 
   let results: ScrollRef | null = null;
   function scrollToFirst() {
@@ -116,6 +129,7 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
       if (local !== wasLocal) selectedScope.set("all");
       wasLocal = local;
       wechatResults.set([]);
+      wechatSubscribedMap.set({});
       prevQuery = q;
       if (!q || props.isLinkMode()) {
         selectedScope.set("all");
@@ -628,6 +642,12 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
                     <Each of={wechatResults().slice(0, 5)} key={(a) => a.biz || a.ghid || a.wxid || a.name}>
                       {(acc) => {
                         const rowKey = () => `acct:${acc().biz || acc().ghid || acc().wxid || acc().name}`;
+                        const subTarget = () => {
+                          const found = findSubscribedWechatFeed(acc());
+                          if (found) return { url: found.url, title: found.title };
+                          return wechatSubscribedMap()[rowKey()] ?? null;
+                        };
+                        const subbed = () => Boolean(subTarget());
                         return (
                         <View class="flex-row items-center justify-between gap-2.5 py-1.5">
                           <View class="flex-row items-center gap-2.5 flex-1 min-w-0">
@@ -665,13 +685,25 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
                             </View>
                           </View>
                           <SipButton
+                            testID={`cmd-wechat-sub-${acc().biz || acc().ghid || acc().wxid || acc().name}`}
                             size="xs"
                             variant="primary"
                             icon={Plus}
                             label={t("command.subscribe")}
                             loadingLabel={t("command.subscribing")}
                             loading={() => wechatSubBusy() === rowKey()}
+                            done={subbed}
+                            doneLabel={t("discover.tabSubscribed")}
                             onPress={() => {
+                              const existing = subTarget();
+                              if (existing) {
+                                props.onOpenSubscribedChannel({
+                                  kind: "rss",
+                                  url: existing.url,
+                                  title: existing.title,
+                                });
+                                return;
+                              }
                               const k = rowKey();
                               if (wechatSubBusy()) return;
                               wechatSubBusy.set(k);
@@ -685,6 +717,10 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
                                 })
                                 .then((res) => {
                                   personalFeeds.set(res.personalFeeds);
+                                  wechatSubscribedMap.update((m) => ({
+                                    ...m,
+                                    [k]: { url: res.feed.url, title: res.feed.title },
+                                  }));
                                   notify(t("command.mpAdded", { name: res.feed.title, n: res.count }));
                                 })
                                 .catch((e) => {
